@@ -454,18 +454,20 @@
 
   function startHeartbeat() {
     if (heartbeatTimer || state.mode === "local") return;
+    const isRemoteHttps = (state.serverUrl || location.origin).startsWith("https://");
+    const intervalMs = isRemoteHttps ? 8000 : 3000;
     heartbeatTimer = setInterval(async () => {
       if (state.mode === "local" || connStatus !== "online") { stopHeartbeat(); return; }
       try {
         const ctrl = new AbortController();
-        const tid = setTimeout(() => ctrl.abort(), 1500);
+        const tid = setTimeout(() => ctrl.abort(), 1800);
         const r = await fetch(`${state.serverUrl || ""}/api/health`, { signal: ctrl.signal });
         clearTimeout(tid);
         if (!r.ok) setConnStatus("off");
       } catch {
         setConnStatus("off");
       }
-    }, 3000);
+    }, intervalMs);
   }
 
   function stopHeartbeat() {
@@ -960,6 +962,20 @@
     const text = await res.text();
     let data = {};
     try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text }; }
+    if (res.status === 401 && state.user && !path.startsWith("/api/auth/")) {
+      // Session revoked or user removed by admin: immediately lock out and clear local session
+      if (state.sse) { state.sse.close(); state.sse = null; }
+      stopHeartbeat();
+      stopReconnectLoop();
+      state.user = null;
+      state.token = "";
+      localStorage.removeItem("pantry_token");
+      saveCachedItems([]);
+      saveOfflineQueue([]);
+      showAuth("login");
+      showAuthError("Your session ended or access was revoked.");
+      throw new Error(data.detail || "Session expired");
+    }
     if (!res.ok) {
       throw new Error(data.detail || `Request failed (${res.status})`);
     }

@@ -416,9 +416,7 @@ public class PantryHostServer extends NanoHTTPD {
             uv.put("created_at", nowIso());
             long uid = db.insert("users", null, uv);
             if (uid < 0) return errResp(Response.Status.CONFLICT, "Username already taken");
-            ContentValues iv = new ContentValues();
-            iv.put("used_by", uid);
-            db.update("invites", iv, "code=?", new String[]{code});
+            db.delete("invites", "code=?", new String[]{code});
             String tok = randHex(32);
             ContentValues sess = new ContentValues();
             sess.put("token", tok);
@@ -452,6 +450,15 @@ public class PantryHostServer extends NanoHTTPD {
                 }
             }
             return jsonResp(Response.Status.OK, new JSONObject().put("members", members).put("invites", invites));
+        }
+
+        if (uri.startsWith("/api/members/") && m == Method.DELETE) {
+            if (!"admin".equals(user.getString("role"))) return errResp(Response.Status.FORBIDDEN, "Admin required");
+            long mid = Long.parseLong(uri.substring("/api/members/".length()).trim());
+            if (mid == user.getLong("id")) return errResp(Response.Status.BAD_REQUEST, "Cannot remove yourself");
+            db.delete("sessions", "user_id=?", new String[]{String.valueOf(mid)});
+            db.delete("users", "id=?", new String[]{String.valueOf(mid)});
+            return jsonResp(Response.Status.OK, new JSONObject().put("deleted", true));
         }
 
         if (uri.equals("/api/invites") && m == Method.POST) {

@@ -599,7 +599,7 @@ async def auth_join(body: JoinRequest, request: Request, response: Response) -> 
         except sqlite3.IntegrityError:
             raise HTTPException(status_code=409, detail="Username already taken")
         uid = int(cur.lastrowid)
-        conn.execute("UPDATE invites SET used_by = ? WHERE code = ?", (uid, code))
+        conn.execute("DELETE FROM invites WHERE code = ?", (code,))
         token = create_session(conn, uid)
         log_activity(conn, uname, "join", f"{dname} joined the household")
 
@@ -665,6 +665,7 @@ async def delete_member(member_id: int, admin: dict[str, Any] = Depends(require_
         row = conn.execute("SELECT username FROM users WHERE id = ?", (member_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Member not found")
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (member_id,))
         conn.execute("DELETE FROM users WHERE id = ?", (member_id,))
         log_activity(conn, admin["username"], "member_remove", f"Removed {row['username']}")
     await broadcast("member_updated", {"id": member_id})

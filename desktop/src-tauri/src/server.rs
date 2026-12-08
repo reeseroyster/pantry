@@ -579,7 +579,7 @@ async fn auth_join(
     )
     .map_err(|_| err(StatusCode::CONFLICT, "Username already taken"))?;
     let uid = conn.last_insert_rowid();
-    let _ = conn.execute("UPDATE invites SET used_by = ?1 WHERE code = ?2", params![uid, code]);
+    let _ = conn.execute("DELETE FROM invites WHERE code = ?1", params![code]);
     let token = rand_token();
     let exp = now_ts() + 60 * 60 * 24 * 90;
     let _ = conn.execute(
@@ -702,6 +702,7 @@ async fn delete_member(
     if member_id == admin.id {
         return Err(err(StatusCode::BAD_REQUEST, "Cannot remove yourself"));
     }
+    let _ = conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![member_id]);
     let _ = conn.execute("DELETE FROM users WHERE id = ?1", params![member_id]);
     broadcast(&st, "member_updated");
     Ok(Json(json!({ "deleted": true })))

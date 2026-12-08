@@ -41,6 +41,13 @@ input, textarea, .invite-box {
 button, input, select, textarea {
   font: inherit;
   color: inherit;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.item-card, .chip, .nav-btn, .invite-box {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
 
 button {
