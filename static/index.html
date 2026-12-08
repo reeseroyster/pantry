@@ -160,7 +160,20 @@
           <button type="button" id="desk-inv-select-btn" class="desk-only">Select</button>
           <button id="add-item-btn" class="primary">+ Add Item</button>
         </div>
-        <div id="inv-chips" class="chips"></div>
+        <div class="filter-sort-wrap">
+          <div class="filter-sort-bar">
+            <button type="button" id="inv-filter-btn" class="small">Filter</button>
+            <button type="button" id="inv-clear-btn" class="ghost small hidden">Clear</button>
+            <select id="inv-sort-select" class="sort-select" aria-label="Sort inventory">
+              <option value="manual">Sort: Manual</option>
+              <option value="name">Sort: Name A–Z</option>
+              <option value="qty-asc">Sort: Qty Low → High</option>
+              <option value="qty-desc">Sort: Qty High → Low</option>
+              <option value="category">Sort: Category</option>
+            </select>
+          </div>
+          <div id="inv-filter-pop" class="filter-pop hidden"></div>
+        </div>
         <div id="inv-list" class="item-list"></div>
         </div>
         <aside id="desk-shop-aside" class="desk-shop-aside">
@@ -188,7 +201,19 @@
           <button type="button" id="desk-shop-select-btn" class="desk-only">Select</button>
           <button type="button" id="shop-add-item-btn" class="primary">+ Add Item</button>
         </div>
-        <div id="shop-chips" class="chips"></div>
+        <div class="filter-sort-wrap">
+          <div class="filter-sort-bar">
+            <button type="button" id="shop-filter-btn" class="small">Filter</button>
+            <button type="button" id="shop-clear-btn" class="ghost small hidden">Clear</button>
+            <select id="shop-sort-select" class="sort-select" aria-label="Sort shopping list">
+              <option value="manual">Sort: Manual</option>
+              <option value="name">Sort: Name A–Z</option>
+              <option value="need-desc">Sort: Needed High → Low</option>
+              <option value="category">Sort: Category</option>
+            </select>
+          </div>
+          <div id="shop-filter-pop" class="filter-pop hidden"></div>
+        </div>
         <div id="shop-out-head" class="section-head hidden"><span style="color:var(--red)">Out of Stock</span><span id="shop-out-count"></span></div>
         <div id="shop-out" class="item-list"></div>
         <div id="shop-low-head" class="section-head hidden"><span style="color:var(--amber)">Running Low</span><span id="shop-low-count"></span></div>

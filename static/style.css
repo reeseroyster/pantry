@@ -271,8 +271,57 @@ label {
 }
 .chip.active {
   background: var(--accent-dim);
+  border-color: var(--accent);
   color: var(--accent);
-  border-color: rgba(52, 211, 153, 0.45);
+}
+
+.filter-sort-wrap {
+  position: relative;
+  margin-bottom: 12px;
+}
+.filter-sort-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.filter-sort-bar .sort-select {
+  width: auto;
+  padding: 6px 10px;
+  font-size: 13px;
+  border-radius: 9px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+.filter-pop {
+  margin-top: 8px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.filter-pop-group-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.filter-pop-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.filter-pop-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
 }
 
 /* Cards */

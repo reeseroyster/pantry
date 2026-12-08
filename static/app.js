@@ -65,7 +65,9 @@
     members: [],
     invites: [],
     tab: "inventory",
-    filter: "all",
+    invStatuses: new Set(),
+    invCats: new Set(),
+    invSort: "manual",
     search: "",
     scanMode: "cart",
     scanner: null,
@@ -75,7 +77,9 @@
     sse: null,
     selectMode: false,
     selectedIds: new Set(),
-    shopFilter: "all",
+    shopStatuses: new Set(),
+    shopCats: new Set(),
+    shopSort: "manual",
     shopSearch: "",
     shopSelectMode: false,
     shopSelectedIds: new Set(),
@@ -1032,19 +1036,58 @@
     }
   }
 
+  function sortItems(list, sortKey) {
+    const arr = list.slice();
+    if (sortKey === "name") arr.sort((a, b) => a.name.localeCompare(b.name));
+    else if (sortKey === "qty-asc") arr.sort((a, b) => (a.quantity - b.quantity) || a.name.localeCompare(b.name));
+    else if (sortKey === "qty-desc") arr.sort((a, b) => (b.quantity - a.quantity) || a.name.localeCompare(b.name));
+    else if (sortKey === "need-desc") arr.sort((a, b) => (b.needed - a.needed) || a.name.localeCompare(b.name));
+    else if (sortKey === "category") arr.sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+    return arr;
+  }
+
+  function renderFilterPopover(kind) {
+    const isShop = kind === "shop";
+    const statuses = isShop ? state.shopStatuses : state.invStatuses;
+    const cats = isShop ? state.shopCats : state.invCats;
+    const btn = $(isShop ? "#shop-filter-btn" : "#inv-filter-btn");
+    const clearBtn = $(isShop ? "#shop-clear-btn" : "#inv-clear-btn");
+    const pop = $(isShop ? "#shop-filter-pop" : "#inv-filter-pop");
+    if (!btn || !pop) return;
+
+    const activeCount = statuses.size + cats.size;
+    btn.textContent = activeCount > 0 ? `Filter (${activeCount})` : "Filter";
+    btn.classList.toggle("primary", activeCount > 0);
+    if (clearBtn) clearBtn.classList.toggle("hidden", activeCount === 0);
+
+    const pool = isShop ? state.items.filter((i) => i.on_list && !i.in_cart) : state.items;
+    const usedCats = Array.from(new Set(pool.map((i) => i.category))).sort();
+
+    pop.innerHTML = `
+      <div>
+        <div class="filter-pop-group-label">Status</div>
+        <div class="filter-pop-chips">
+          <button type="button" class="chip ${statuses.has("out") ? "active" : ""}" data-f-kind="${kind}" data-f-status="out">Out of Stock</button>
+          <button type="button" class="chip ${statuses.has("low") ? "active" : ""}" data-f-kind="${kind}" data-f-status="low">Running Low</button>
+        </div>
+      </div>
+      ${usedCats.length ? `
+      <div>
+        <div class="filter-pop-group-label">Categories</div>
+        <div class="filter-pop-chips">
+          ${usedCats.map((c) => `<button type="button" class="chip ${cats.has(c) ? "active" : ""}" data-f-kind="${kind}" data-f-cat="${esc(c)}">${esc(c)}</button>`).join("")}
+        </div>
+      </div>` : ""}
+      <div class="filter-pop-foot">
+        <button type="button" class="ghost small" data-f-clear="${kind}" ${activeCount === 0 ? "disabled" : ""}>Clear Filters</button>
+        <button type="button" class="small primary" data-f-close="${kind}">Done</button>
+      </div>
+    `;
+  }
+
   function renderChips() {
-    const outCount = state.items.filter((i) => i.on_list).length;
-    if (state.filter === "low" && outCount === 0) state.filter = "all";
-    const usedCats = Array.from(new Set(state.items.map((i) => i.category))).sort();
-    const chips = [{ id: "all", label: `All (${state.items.length})` }];
-    if (outCount > 0) chips.push({ id: "low", label: `Out / Low (${outCount})` });
-    usedCats.forEach((c) => chips.push({ id: `cat:${c}`, label: c }));
-    $("#inv-chips").innerHTML = chips
-      .map(
-        (c) =>
-          `<button class="chip ${state.filter === c.id ? "active" : ""}" data-filter="${esc(c.id)}">${esc(c.label)}</button>`
-      )
-      .join("");
+    renderFilterPopover("inv");
+    renderFilterPopover("shop");
   }
 
   function renderSelectBar() {
@@ -1068,15 +1111,20 @@
 
   function getFilteredInventory() {
     const q = state.search.trim().toLowerCase();
-    return state.items.filter((item) => {
-      if (state.filter === "low" && !item.on_list) return false;
-      if (state.filter.startsWith("cat:") && item.category !== state.filter.slice(4)) return false;
+    const filtered = state.items.filter((item) => {
+      if (state.invStatuses.size > 0) {
+        const matchOut = state.invStatuses.has("out") && item.quantity === 0;
+        const matchLow = state.invStatuses.has("low") && item.quantity > 0 && item.low_stock;
+        if (!matchOut && !matchLow) return false;
+      }
+      if (state.invCats.size > 0 && !state.invCats.has(item.category)) return false;
       if (q) {
         const hay = `${item.name} ${item.category} ${item.barcode} ${item.notes}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
+    return sortItems(filtered, state.invSort);
   }
 
   const COG_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`;
@@ -1170,34 +1218,21 @@
 
   function renderShopping() {
     renderShopSelectBar();
+    renderFilterPopover("shop");
     const q = state.shopSearch.trim().toLowerCase();
     const matchSearch = (i) => {
+      if (state.shopCats.size > 0 && !state.shopCats.has(i.category)) return false;
       if (!q) return true;
       return `${i.name} ${i.category} ${i.barcode} ${i.notes}`.toLowerCase().includes(q);
     };
-    const allOut = state.items.filter((i) => i.on_list && !i.in_cart && i.quantity === 0 && matchSearch(i));
-    const allLow = state.items.filter((i) => i.on_list && !i.in_cart && i.quantity > 0 && matchSearch(i));
+    const allOut = sortItems(state.items.filter((i) => i.on_list && !i.in_cart && i.quantity === 0 && matchSearch(i)), state.shopSort);
+    const allLow = sortItems(state.items.filter((i) => i.on_list && !i.in_cart && i.quantity > 0 && matchSearch(i)), state.shopSort);
     const inCart = state.items.filter((i) => i.in_cart && matchSearch(i));
 
-    // Auto-reset filter if that bucket is now empty
-    if (state.shopFilter === "out" && allOut.length === 0) state.shopFilter = "all";
-    if (state.shopFilter === "low" && allLow.length === 0) state.shopFilter = "all";
-
-    const shopChipsEl = $("#shop-chips");
-    if (shopChipsEl) {
-      const chips = [{ id: "all", label: `All (${allOut.length + allLow.length})` }];
-      if (allOut.length > 0) chips.push({ id: "out", label: `Out of Stock (${allOut.length})` });
-      if (allLow.length > 0) chips.push({ id: "low", label: `Running Low (${allLow.length})` });
-      shopChipsEl.innerHTML = chips
-        .map(
-          (c) =>
-            `<button class="chip ${state.shopFilter === c.id ? "active" : ""}" data-shop-filter="${c.id}">${esc(c.label)}</button>`
-        )
-        .join("");
-    }
-
-    const outItems = state.shopFilter === "low" ? [] : allOut;
-    const lowItems = state.shopFilter === "out" ? [] : allLow;
+    const showOut = state.shopStatuses.size === 0 || state.shopStatuses.has("out");
+    const showLow = state.shopStatuses.size === 0 || state.shopStatuses.has("low");
+    const outItems = showOut ? allOut : [];
+    const lowItems = showLow ? allLow : [];
 
     $("#checkout-bar").classList.toggle("hidden", inCart.length === 0);
     $("#checkout-count").textContent = `${inCart.length} in cart`;
@@ -1625,20 +1660,66 @@
     openItemModal(null, { name: q, quantity: 0, min_quantity: 1 });
   };
 
-  $("#inv-chips").addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-filter]");
-    if (!btn) return;
-    state.filter = btn.dataset.filter;
-    renderChips();
-    renderInventory();
-  });
+  function bindFilterSort(kind) {
+    const isShop = kind === "shop";
+    const filterBtn = $(isShop ? "#shop-filter-btn" : "#inv-filter-btn");
+    const clearBtn = $(isShop ? "#shop-clear-btn" : "#inv-clear-btn");
+    const sortSel = $(isShop ? "#shop-sort-select" : "#inv-sort-select");
+    const pop = $(isShop ? "#shop-filter-pop" : "#inv-filter-pop");
+    const refresh = () => {
+      renderFilterPopover(kind);
+      if (isShop) renderShopping(); else renderInventory();
+    };
+    const clearAll = () => {
+      if (isShop) { state.shopStatuses.clear(); state.shopCats.clear(); }
+      else { state.invStatuses.clear(); state.invCats.clear(); }
+      refresh();
+    };
 
-  $("#shop-chips").addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-shop-filter]");
-    if (!btn) return;
-    state.shopFilter = btn.dataset.shopFilter;
-    renderShopping();
-  });
+    if (filterBtn && pop) {
+      filterBtn.onclick = () => {
+        renderFilterPopover(kind);
+        pop.classList.toggle("hidden");
+      };
+    }
+    if (clearBtn) clearBtn.onclick = clearAll;
+    if (sortSel) {
+      sortSel.onchange = () => {
+        if (isShop) state.shopSort = sortSel.value;
+        else state.invSort = sortSel.value;
+        if (isShop) renderShopping(); else renderInventory();
+      };
+    }
+    if (pop) {
+      pop.addEventListener("click", (e) => {
+        const stBtn = e.target.closest("[data-f-status]");
+        if (stBtn) {
+          const set = isShop ? state.shopStatuses : state.invStatuses;
+          const val = stBtn.dataset.fStatus;
+          if (set.has(val)) set.delete(val); else set.add(val);
+          refresh();
+          return;
+        }
+        const catBtn = e.target.closest("[data-f-cat]");
+        if (catBtn) {
+          const set = isShop ? state.shopCats : state.invCats;
+          const val = catBtn.dataset.fCat;
+          if (set.has(val)) set.delete(val); else set.add(val);
+          refresh();
+          return;
+        }
+        if (e.target.closest("[data-f-clear]")) {
+          clearAll();
+          return;
+        }
+        if (e.target.closest("[data-f-close]")) {
+          pop.classList.add("hidden");
+        }
+      });
+    }
+  }
+  bindFilterSort("inv");
+  bindFilterSort("shop");
 
   $("#add-item-btn").onclick = () => openItemModal();
   if ($("#side-add-btn")) $("#side-add-btn").onclick = () => openItemModal();
