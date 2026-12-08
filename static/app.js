@@ -38,6 +38,12 @@
     lastScanAt: 0,
     receiptRows: [],
     sse: null,
+    selectMode: false,
+    selectedIds: new Set(),
+    shopFilter: "all",
+    shopSearch: "",
+    shopSelectMode: false,
+    shopSelectedIds: new Set(),
   };
 
   // ---------- Helpers ----------
@@ -75,17 +81,26 @@
     const qty = Number(it.quantity) || 0;
     const minQ = Number(it.min_quantity) ?? 1;
     const manual = Boolean(it.manual_list);
+    const runningLowFlag = Boolean(it.running_low);
+    const customNeed = Number(it.need_qty) || 0;
     const shortage = Math.max(0, minQ - qty);
+    const isOut = qty === 0 && (minQ > 0 || manual);
+    const isRunningLow = qty > 0 && (runningLowFlag || shortage > 0);
+    const onList = isOut || isRunningLow || manual;
+    const defaultNeed = shortage > 0 ? shortage : (runningLowFlag || manual ? 1 : 0);
     return {
       ...it,
       quantity: qty,
       min_quantity: minQ,
       manual_list: manual,
+      running_low: runningLowFlag,
+      need_qty: customNeed,
       in_cart: Boolean(it.in_cart),
       cart_qty: Number(it.cart_qty) || 0,
-      on_list: shortage > 0 || manual,
-      low_stock: shortage > 0,
-      needed: shortage > 0 ? shortage : (manual ? 1 : 0),
+      on_list: onList,
+      is_out: isOut,
+      low_stock: isRunningLow,
+      needed: onList && customNeed > 0 ? customNeed : defaultNeed,
     };
   }
 
@@ -100,8 +115,19 @@
     };
 
     if (path === "/api/items" && method === "GET") {
-      const sorted = [...db.items].sort((a, b) => a.name.localeCompare(b.name)).map(enrichLocalItem);
+      const sorted = [...db.items]
+        .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0) || a.name.localeCompare(b.name))
+        .map(enrichLocalItem);
       return Promise.resolve({ items: sorted, activity: db.activity });
+    }
+    if (path === "/api/items/reorder" && method === "POST") {
+      const ids = body.ids || [];
+      ids.forEach((id, idx) => {
+        const it = db.items.find((x) => x.id === id);
+        if (it) it.sort_order = idx;
+      });
+      saveLocalDb(db);
+      return Promise.resolve({ ok: true });
     }
     if (path === "/api/members" && method === "GET") {
       return Promise.resolve({
@@ -132,7 +158,7 @@
       saveLocalDb(db);
       return Promise.resolve({ item: enrichLocalItem(item) });
     }
-    const mId = path.match(/^\/api\/items\/(\d+)(\/adjust|\/mark-out)?$/);
+    const mId = path.match(/^\/api\/items\/(\d+)(\/adjust|\/mark-out|\/toggle-low)?$/);
     if (mId) {
       const id = Number(mId[1]);
       const sub = mId[2] || "";
@@ -148,7 +174,11 @@
       if (sub === "/adjust") {
         const delta = Number(body.delta) || 0;
         it.quantity = Math.max(0, (Number(it.quantity) || 0) + delta);
-        if (delta > 0 && it.quantity >= it.min_quantity) it.manual_list = false;
+        if (delta > 0) {
+          it.running_low = false;
+          if (it.quantity >= it.min_quantity) it.manual_list = false;
+        }
+        if (it.quantity === 0) it.running_low = false;
         it.updated_at = now;
         log(`${delta > 0 ? "Restocked" : "Used"} ${it.name} -> ${it.quantity}`);
         saveLocalDb(db);
@@ -156,9 +186,17 @@
       }
       if (sub === "/mark-out") {
         it.quantity = 0;
+        it.running_low = false;
         it.min_quantity = Math.max(1, Number(it.min_quantity) || 1);
         it.updated_at = now;
         log(`Marked ${it.name} as out`);
+        saveLocalDb(db);
+        return Promise.resolve({ item: enrichLocalItem(it) });
+      }
+      if (sub === "/toggle-low") {
+        it.running_low = !it.running_low;
+        it.updated_at = now;
+        log(`${it.running_low ? "Marked running low" : "Cleared running low"}: ${it.name}`);
         saveLocalDb(db);
         return Promise.resolve({ item: enrichLocalItem(it) });
       }
@@ -249,11 +287,14 @@
     if (path === "/api/receipt/commit" && method === "POST") {
       const entries = body.entries || [];
       entries.forEach((e) => {
+        const bc = String(e.barcode || "").trim();
         let it = e.matched_item_id ? db.items.find((x) => x.id === e.matched_item_id) : null;
+        if (!it && bc) it = db.items.find((x) => x.barcode === bc);
         if (!it) it = db.items.find((x) => x.name.toLowerCase() === String(e.name).toLowerCase());
         if (it) {
           it.quantity += Number(e.quantity) || 1;
-          it.in_cart = false; it.cart_qty = 0; it.manual_list = false;
+          if (!it.barcode && bc) it.barcode = bc;
+          it.in_cart = false; it.cart_qty = 0; it.manual_list = false; it.running_low = false;
           it.updated_at = now;
         } else {
           db.items.push({
@@ -264,8 +305,9 @@
             quantity: Number(e.quantity) || 1,
             min_quantity: 1,
             unit: "",
-            barcode: "",
+            barcode: bc,
             manual_list: false,
+            running_low: false,
             in_cart: false,
             cart_qty: 0,
             notes: "",
@@ -458,6 +500,7 @@
 
   // ---------- Navigation ----------
   function setTab(tab) {
+    if (window.getSelection) window.getSelection().removeAllRanges();
     if (state.tab === "scan" && tab !== "scan") stopCamera();
     state.tab = tab;
     ["inventory", "shopping", "scan", "family"].forEach((t) => {
@@ -488,12 +531,11 @@
 
   function renderChips() {
     const outCount = state.items.filter((i) => i.on_list).length;
+    if (state.filter === "low" && outCount === 0) state.filter = "all";
     const usedCats = Array.from(new Set(state.items.map((i) => i.category))).sort();
-    const chips = [
-      { id: "all", label: `All (${state.items.length})` },
-      { id: "low", label: `Out / Low (${outCount})` },
-      ...usedCats.map((c) => ({ id: `cat:${c}`, label: c })),
-    ];
+    const chips = [{ id: "all", label: `All (${state.items.length})` }];
+    if (outCount > 0) chips.push({ id: "low", label: `Out / Low (${outCount})` });
+    usedCats.forEach((c) => chips.push({ id: `cat:${c}`, label: c }));
     $("#inv-chips").innerHTML = chips
       .map(
         (c) =>
@@ -502,17 +544,43 @@
       .join("");
   }
 
-  function renderInventory() {
+  function renderSelectBar() {
+    const bar = $("#select-bar");
+    bar.classList.toggle("hidden", !state.selectMode);
+    $("#select-count").textContent = `${state.selectedIds.size} selected`;
+    const allBtn = $("#bulk-select-all-btn");
+    if (allBtn && state.selectMode) {
+      const visibleIds = getFilteredInventory().map((i) => i.id);
+      const allSelected = visibleIds.length > 0 && visibleIds.every((id) => state.selectedIds.has(id));
+      allBtn.textContent = allSelected ? "Deselect All" : "Select All";
+    }
+  }
+
+  function exitSelectMode() {
+    state.selectMode = false;
+    state.selectedIds.clear();
+    renderSelectBar();
+    renderInventory();
+  }
+
+  function getFilteredInventory() {
     const q = state.search.trim().toLowerCase();
-    const list = state.items.filter((item) => {
+    return state.items.filter((item) => {
       if (state.filter === "low" && !item.on_list) return false;
       if (state.filter.startsWith("cat:") && item.category !== state.filter.slice(4)) return false;
       if (q) {
-        const hay = `${item.name} ${item.category} ${item.location} ${item.barcode} ${item.notes}`.toLowerCase();
+        const hay = `${item.name} ${item.category} ${item.barcode} ${item.notes}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
+  }
+
+  const COG_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`;
+
+  function renderInventory() {
+    renderSelectBar();
+    const list = getFilteredInventory();
 
     const el = $("#inv-list");
     if (!list.length) {
@@ -526,86 +594,168 @@
 
     el.innerHTML = list
       .map((item) => {
-        const cls = item.quantity === 0 ? "out" : item.low_stock ? "low" : "";
+        const isSel = state.selectMode && state.selectedIds.has(item.id);
+        const cls = `${item.quantity === 0 ? "out" : item.low_stock ? "low" : ""} ${isSel ? "selected" : ""}`;
         let pill = `<span class="pill ok">In stock</span>`;
         if (item.quantity === 0) pill = `<span class="pill out">Out • On list</span>`;
-        else if (item.low_stock) pill = `<span class="pill low">Low (min ${item.min_quantity}) • On list</span>`;
+        else if (item.low_stock) pill = `<span class="pill low">Running low • On list</span>`;
         else if (item.manual_list) pill = `<span class="pill cart">On list</span>`;
 
         const unitTxt = item.unit ? ` ${esc(item.unit)}` : "";
         const bcTxt = item.barcode ? `<span>🔖 ${esc(item.barcode)}</span>` : "";
 
         return `
-        <div class="item-card ${cls}" data-id="${item.id}">
-          <div class="item-info" data-action="edit">
+        <div class="swipe-wrap" data-swipe-kind="inventory" data-id="${item.id}">
+          <div class="swipe-bg">Delete</div>
+          <div class="item-card inv-card ${cls}" data-id="${item.id}" ${state.selectMode ? 'data-action="toggle-select"' : ""}>
+          ${
+            state.selectMode
+              ? `<button class="check-btn ${isSel ? "checked" : ""}" data-action="toggle-select">${isSel ? "✓" : ""}</button>`
+              : ""
+          }
+          <div class="item-info" style="cursor:${state.selectMode ? "pointer" : "default"}">
             <div class="item-name">${esc(item.name)} ${pill}</div>
             <div class="item-meta">
               <span>${esc(item.category)}</span>
-              <span>• ${esc(item.location)}</span>
               ${item.unit ? `<span>• ${item.quantity}${unitTxt}</span>` : ""}
               ${bcTxt}
             </div>
           </div>
-          <div class="item-actions">
-            <div class="stepper">
-              <button data-action="dec" aria-label="Decrease">−</button>
-              <span>${item.quantity}</span>
-              <button data-action="inc" aria-label="Increase">+</button>
-            </div>
-            ${
-              item.quantity > 0
-                ? `<button class="danger small" data-action="out">Out</button>`
-                : ""
-            }
+          ${
+            state.selectMode
+              ? `<span class="drag-handle" data-drag-handle="1" title="Drag to reorder">⋮⋮</span>`
+              : `<div class="item-actions">
+                  <button class="ghost small cog-btn" data-action="edit" title="Item settings" aria-label="Item settings">${COG_SVG}</button>
+                  <div class="stepper">
+                    <button data-action="dec" aria-label="Decrease">−</button>
+                    <span>${item.quantity}</span>
+                    <button data-action="inc" aria-label="Increase">+</button>
+                  </div>
+                  ${
+                    item.quantity > 0
+                      ? `<button class="${item.running_low ? "warn" : "ghost"} small" data-action="toggle-low" title="Mark running low">Low</button>
+                         <button class="danger small" data-action="out">Out</button>`
+                      : ""
+                  }
+                </div>`
+          }
           </div>
         </div>`;
       })
       .join("");
   }
 
+  function renderShopSelectBar() {
+    const bar = $("#shop-select-bar");
+    if (!bar) return;
+    bar.classList.toggle("hidden", !state.shopSelectMode);
+    $("#shop-select-count").textContent = `${state.shopSelectedIds.size} selected`;
+    const allBtn = $("#shop-select-all-btn");
+    if (allBtn && state.shopSelectMode) {
+      const visibleIds = state.items.filter((i) => i.on_list && !i.in_cart).map((i) => i.id);
+      const allSel = visibleIds.length > 0 && visibleIds.every((id) => state.shopSelectedIds.has(id));
+      allBtn.textContent = allSel ? "Deselect All" : "Select All";
+    }
+  }
+
+  function exitShopSelectMode() {
+    state.shopSelectMode = false;
+    state.shopSelectedIds.clear();
+    renderShopSelectBar();
+    renderShopping();
+  }
+
   function renderShopping() {
-    const toBuy = state.items.filter((i) => i.on_list && !i.in_cart);
-    const inCart = state.items.filter((i) => i.in_cart);
+    renderShopSelectBar();
+    const q = state.shopSearch.trim().toLowerCase();
+    const matchSearch = (i) => {
+      if (!q) return true;
+      return `${i.name} ${i.category} ${i.barcode} ${i.notes}`.toLowerCase().includes(q);
+    };
+    const allOut = state.items.filter((i) => i.on_list && !i.in_cart && i.quantity === 0 && matchSearch(i));
+    const allLow = state.items.filter((i) => i.on_list && !i.in_cart && i.quantity > 0 && matchSearch(i));
+    const inCart = state.items.filter((i) => i.in_cart && matchSearch(i));
+
+    // Auto-reset filter if that bucket is now empty
+    if (state.shopFilter === "out" && allOut.length === 0) state.shopFilter = "all";
+    if (state.shopFilter === "low" && allLow.length === 0) state.shopFilter = "all";
+
+    const shopChipsEl = $("#shop-chips");
+    if (shopChipsEl) {
+      const chips = [{ id: "all", label: `All (${allOut.length + allLow.length})` }];
+      if (allOut.length > 0) chips.push({ id: "out", label: `Out of Stock (${allOut.length})` });
+      if (allLow.length > 0) chips.push({ id: "low", label: `Running Low (${allLow.length})` });
+      shopChipsEl.innerHTML = chips
+        .map(
+          (c) =>
+            `<button class="chip ${state.shopFilter === c.id ? "active" : ""}" data-shop-filter="${c.id}">${esc(c.label)}</button>`
+        )
+        .join("");
+    }
+
+    const outItems = state.shopFilter === "low" ? [] : allOut;
+    const lowItems = state.shopFilter === "out" ? [] : allLow;
 
     $("#checkout-bar").classList.toggle("hidden", inCart.length === 0);
-    $("#checkout-count").textContent = `${inCart.length} item${inCart.length === 1 ? "" : "s"} in cart`;
+    $("#checkout-count").textContent = `${inCart.length} in cart`;
 
-    $("#shop-to-buy-head").classList.toggle("hidden", toBuy.length === 0);
-    $("#shop-to-buy-count").textContent = toBuy.length;
+    $("#shop-out-head").classList.toggle("hidden", outItems.length === 0);
+    $("#shop-out-count").textContent = outItems.length;
+    $("#shop-low-head").classList.toggle("hidden", lowItems.length === 0);
+    $("#shop-low-count").textContent = lowItems.length;
     $("#shop-cart-head").classList.toggle("hidden", inCart.length === 0);
     $("#shop-cart-count").textContent = inCart.length;
-    $("#shop-empty").classList.toggle("hidden", toBuy.length > 0 || inCart.length > 0);
+    $("#shop-empty").classList.toggle("hidden", outItems.length > 0 || lowItems.length > 0 || inCart.length > 0);
 
-    $("#shop-to-buy").innerHTML = toBuy
-      .map(
-        (item) => `
-      <div class="item-card ${item.quantity === 0 ? "out" : "low"}" data-id="${item.id}">
-        <button class="check-btn" data-action="cart-on" title="Put in cart"></button>
-        <div class="item-info" data-action="edit">
-          <div class="item-name">${esc(item.name)} <span class="pill ${item.quantity === 0 ? "out" : "low"}">Need ${item.needed}</span></div>
+    const renderShopCard = (item, isOut) => {
+      const isSel = state.shopSelectMode && state.shopSelectedIds.has(item.id);
+      const cardAct = state.shopSelectMode ? "shop-toggle-select" : "cart-on";
+      return `
+      <div class="swipe-wrap" data-swipe-kind="shopping" data-id="${item.id}">
+        <div class="swipe-bg">Remove</div>
+        <div class="item-card shop-card ${isOut ? "out" : "low"} ${isSel ? "selected" : ""}" data-id="${item.id}" data-action="${cardAct}" style="cursor:pointer">
+        ${
+          state.shopSelectMode
+            ? `<button class="check-btn ${isSel ? "checked" : ""}" data-action="shop-toggle-select">${isSel ? "✓" : ""}</button>`
+            : `<button class="check-btn" data-action="cart-on" title="Put in cart"></button>`
+        }
+        <div class="item-info" style="cursor:pointer">
+          <div class="item-name">${esc(item.name)} <span class="pill ${isOut ? "out" : "low"}">${isOut ? `Need ${item.needed}` : `${item.quantity} left`}</span></div>
           <div class="item-meta">
             <span>${esc(item.category)}</span>
-            <span>• ${item.quantity} in stock</span>
-            <span>• ${esc(item.location)}</span>
+            <span>• ${isOut ? "Out of stock" : "Running low"}</span>
           </div>
         </div>
-        <div class="item-actions">
-          <button class="small" data-action="quick-restock">+${item.needed} Stock</button>
+        ${
+          state.shopSelectMode
+            ? `<span class="drag-handle" data-drag-handle="1" title="Drag to reorder">⋮⋮</span>`
+            : `<div class="item-actions">
+                <button class="ghost small cog-btn" data-action="edit" title="Item settings" aria-label="Item settings">${COG_SVG}</button>
+                <div class="stepper">
+                  <button data-action="need-dec" aria-label="Decrease needed">−</button>
+                  <span>${item.needed}</span>
+                  <button data-action="need-inc" aria-label="Increase needed">+</button>
+                </div>
+              </div>`
+        }
         </div>
-      </div>`
-      )
-      .join("");
+      </div>`;
+    };
+
+    $("#shop-out").innerHTML = outItems.map((i) => renderShopCard(i, true)).join("");
+    $("#shop-low").innerHTML = lowItems.map((i) => renderShopCard(i, false)).join("");
 
     $("#shop-cart").innerHTML = inCart
       .map(
         (item) => `
-      <div class="item-card in-cart" data-id="${item.id}">
+      <div class="item-card in-cart" data-id="${item.id}" data-action="cart-off" style="cursor:pointer">
         <button class="check-btn checked" data-action="cart-off" title="Remove from cart">✓</button>
-        <div class="item-info" data-action="edit">
+        <div class="item-info" style="cursor:pointer">
           <div class="item-name" style="text-decoration:line-through">${esc(item.name)}</div>
           <div class="item-meta"><span>Buying ${item.cart_qty} • ${esc(item.category)}</span></div>
         </div>
         <div class="item-actions">
+          <button class="ghost small cog-btn" data-action="edit" title="Item settings" aria-label="Item settings">${COG_SVG}</button>
           <div class="stepper">
             <button data-action="cart-dec">−</button>
             <span>${item.cart_qty}</span>
@@ -672,12 +822,12 @@
 
   // ---------- Modal ----------
   function populateSelects() {
-    $("#f-cat").innerHTML = state.categories
+    const catHtml = state.categories
       .map((c) => `<option value="${esc(c)}">${esc(c)}</option>`)
       .join("");
-    $("#f-loc").innerHTML = state.locations
-      .map((l) => `<option value="${esc(l)}">${esc(l)}</option>`)
-      .join("");
+    $("#f-cat").innerHTML = catHtml;
+    const bulkCat = $("#bulk-move-cat");
+    if (bulkCat) bulkCat.innerHTML = catHtml;
   }
 
   function openItemModal(item = null, prefill = {}) {
@@ -685,13 +835,14 @@
     $("#f-id").value = item ? item.id : "";
     $("#f-name").value = item ? item.name : prefill.name || "";
     $("#f-cat").value = item ? item.category : prefill.category || "Groceries";
-    $("#f-loc").value = item ? item.location : prefill.location || "Pantry";
     $("#f-qty").value = item ? item.quantity : prefill.quantity ?? 1;
     $("#f-min").value = item ? item.min_quantity : prefill.min_quantity ?? 1;
     $("#f-unit").value = item ? item.unit : prefill.unit || "";
     $("#f-barcode").value = item ? item.barcode : prefill.barcode || "";
     $("#f-notes").value = item ? item.notes : prefill.notes || "";
     $("#f-delete").classList.toggle("hidden", !item);
+    $("#f-delete").dataset.armed = "";
+    $("#f-delete").textContent = "Delete";
     $("#item-modal").classList.remove("hidden");
     $("#f-name").focus();
   }
@@ -701,7 +852,16 @@
   }
 
   // ---------- Barcode Scanner ----------
+  window.__onNativeBarcode = (code) => {
+    if (code) handleBarcode(code);
+  };
+
   async function startCamera() {
+    // Prefer native hardware-accelerated ML Kit scanner in the Android app
+    if (window.PantryNative && typeof window.PantryNative.scanBarcode === "function") {
+      window.PantryNative.scanBarcode();
+      return;
+    }
     if (typeof Html5Qrcode === "undefined") {
       toast("Barcode library failed to load");
       return;
@@ -712,10 +872,32 @@
     $("#stop-cam-btn").classList.remove("hidden");
 
     try {
-      state.scanner = new Html5Qrcode("barcode-reader");
+      const formats = typeof Html5QrcodeSupportedFormats !== "undefined"
+        ? [
+            Html5QrcodeSupportedFormats.UPC_A,
+            Html5QrcodeSupportedFormats.UPC_E,
+            Html5QrcodeSupportedFormats.EAN_13,
+            Html5QrcodeSupportedFormats.EAN_8,
+            Html5QrcodeSupportedFormats.CODE_128,
+            Html5QrcodeSupportedFormats.QR_CODE,
+          ]
+        : undefined;
+      state.scanner = new Html5Qrcode("barcode-reader", {
+        formatsToSupport: formats,
+        useBarCodeDetectorIfSupported: true,
+        verbose: false,
+      });
       await state.scanner.start(
         { facingMode: "environment" },
-        { fps: 10, qrbox: { width: 260, height: 140 } },
+        {
+          fps: 6,
+          qrbox: { width: 260, height: 120 },
+          videoConstraints: {
+            facingMode: "environment",
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+        },
         (decodedText) => {
           const now = Date.now();
           if (decodedText === state.lastScanCode && now - state.lastScanAt < 2500) return;
@@ -786,6 +968,7 @@
         <div class="receipt-match">
           <span>Match:</span>
           <select class="r-match" style="padding:5px 8px;font-size:12.5px">${options}</select>
+          ${r.barcode ? `<span style="white-space:nowrap;font-size:11.5px;color:var(--accent)">🔖 ${esc(r.barcode)}</span>` : ""}
         </div>
       </div>`
       )
@@ -900,12 +1083,29 @@
     renderInventory();
   });
 
+  $("#shop-search").addEventListener("input", (e) => {
+    state.shopSearch = e.target.value;
+    renderShopping();
+  });
+
+  $("#shop-add-item-btn").onclick = () => {
+    const q = $("#shop-search").value.trim();
+    openItemModal(null, { name: q, quantity: 0, min_quantity: 1 });
+  };
+
   $("#inv-chips").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-filter]");
     if (!btn) return;
     state.filter = btn.dataset.filter;
     renderChips();
     renderInventory();
+  });
+
+  $("#shop-chips").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-shop-filter]");
+    if (!btn) return;
+    state.shopFilter = btn.dataset.shopFilter;
+    renderShopping();
   });
 
   $("#add-item-btn").onclick = () => openItemModal();
@@ -921,7 +1121,6 @@
     const payload = {
       name: $("#f-name").value,
       category: $("#f-cat").value,
-      location: $("#f-loc").value,
       quantity: Number($("#f-qty").value),
       min_quantity: Number($("#f-min").value),
       unit: $("#f-unit").value,
@@ -936,6 +1135,12 @@
         await api("/api/items", { method: "POST", body: payload });
         toast("Item added");
       }
+      if (payload.barcode) {
+        $("#scan-result").innerHTML = `<div class="item-card"><div class="item-info" style="cursor:default">
+          <div class="item-name">${esc(payload.name)} <span class="pill ok">Saved</span></div>
+          <div class="item-meta"><span>Barcode ${esc(payload.barcode)} linked • ${payload.quantity} in stock</span></div>
+        </div></div>`;
+      }
       closeItemModal();
       await refreshItems();
     } catch (err) {
@@ -945,7 +1150,13 @@
 
   $("#f-delete").addEventListener("click", async () => {
     const id = $("#f-id").value;
-    if (!id || !confirm("Delete this item from inventory?")) return;
+    if (!id) return;
+    const btn = $("#f-delete");
+    if (btn.dataset.armed !== "1") {
+      btn.dataset.armed = "1";
+      btn.textContent = "Tap again to delete";
+      return;
+    }
     try {
       await api(`/api/items/${id}`, { method: "DELETE" });
       closeItemModal();
@@ -956,8 +1167,547 @@
     }
   });
 
-  // Inventory & Shopping card actions
+  // Long-press on an inventory card enters Select Mode; FLIP drag-to-reorder glides smoothly under finger
+  let holdTimer = null;
+  let holdStartX = 0;
+  let holdStartY = 0;
+  let suppressNextClick = false;
+  let dragCard = null;
+  let dragMoved = false;
+  let dragOriginY = 0;
+  const invListEl = $("#inv-list");
+
+  function cancelHold() {
+    if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
+  }
+
+  function startDrag(card, clientY, pointerId) {
+    dragCard = card;
+    dragMoved = false;
+    dragOriginY = clientY;
+    card.classList.add("dragging");
+    card.style.touchAction = "none";
+    card.style.transform = "translate3d(0, 0, 0) scale(1.02)";
+    if (pointerId != null) {
+      try { card.setPointerCapture(pointerId); } catch {}
+    }
+    if (navigator.vibrate) navigator.vibrate(20);
+  }
+
+  function updateDrag(y) {
+    if (!dragCard) return;
+    let dy = y - dragOriginY;
+    if (Math.abs(dy) > 4) dragMoved = true;
+
+    dragCard.style.transform = `translate3d(0, ${dy}px, 0) scale(1.02)`;
+
+    const dragRect = dragCard.getBoundingClientRect();
+    const dragMid = dragRect.top + dragRect.height / 2;
+
+    const prev = dragCard.previousElementSibling;
+    if (prev && prev.classList.contains("swipe-wrap")) {
+      const prevRect = prev.getBoundingClientRect();
+      if (dragMid < prevRect.top + prevRect.height / 2) {
+        const prevBeforeTop = prevRect.top;
+        const cardBeforeTop = dragCard.offsetTop;
+        invListEl.insertBefore(dragCard, prev);
+        const cardShift = dragCard.offsetTop - cardBeforeTop;
+        dragOriginY += cardShift;
+        dy = y - dragOriginY;
+        dragCard.style.transform = `translate3d(0, ${dy}px, 0) scale(1.02)`;
+        animateSwap(prev, prevBeforeTop - prev.getBoundingClientRect().top);
+        dragMoved = true;
+        return;
+      }
+    }
+
+    const next = dragCard.nextElementSibling;
+    if (next && next.classList.contains("swipe-wrap")) {
+      const nextRect = next.getBoundingClientRect();
+      if (dragMid > nextRect.top + nextRect.height / 2) {
+        const nextBeforeTop = nextRect.top;
+        const cardBeforeTop = dragCard.offsetTop;
+        invListEl.insertBefore(dragCard, next.nextSibling);
+        const cardShift = dragCard.offsetTop - cardBeforeTop;
+        dragOriginY += cardShift;
+        dy = y - dragOriginY;
+        dragCard.style.transform = `translate3d(0, ${dy}px, 0) scale(1.02)`;
+        animateSwap(next, nextBeforeTop - next.getBoundingClientRect().top);
+        dragMoved = true;
+      }
+    }
+  }
+
+  function animateSwap(sibling, deltaY) {
+    sibling.style.transition = "none";
+    sibling.style.transform = `translate3d(0, ${deltaY}px, 0)`;
+    sibling.getBoundingClientRect(); // force reflow
+    sibling.style.transition = "transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1)";
+    sibling.style.transform = "translate3d(0, 0, 0)";
+    setTimeout(() => {
+      if (sibling.isConnected) {
+        sibling.style.transition = "";
+        sibling.style.transform = "";
+      }
+    }, 200);
+  }
+
+  async function finishDrag() {
+    if (!dragCard) return;
+    const card = dragCard;
+    const moved = dragMoved;
+    dragCard = null;
+    dragMoved = false;
+
+    card.style.transition = "transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1)";
+    card.style.transform = "translate3d(0, 0, 0) scale(1)";
+    card.style.touchAction = "";
+    setTimeout(() => {
+      card.classList.remove("dragging");
+      card.style.transition = "";
+      card.style.transform = "";
+    }, 165);
+
+    if (!moved) return;
+    suppressNextClick = true;
+
+    const orderedIds = Array.from(invListEl.querySelectorAll(".inv-card")).map((c) => Number(c.dataset.id));
+    const byId = new Map(state.items.map((i) => [i.id, i]));
+    const visibleSet = new Set(orderedIds);
+    const reordered = orderedIds.map((id) => byId.get(id)).filter(Boolean);
+    const rest = state.items.filter((i) => !visibleSet.has(i.id));
+    state.items = [...reordered, ...rest];
+    const allIds = state.items.map((i) => i.id);
+    try {
+      await api("/api/items/reorder", { method: "POST", body: { ids: allIds } });
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+
+  invListEl.addEventListener("contextmenu", (e) => {
+    if (e.target.closest(".inv-card")) e.preventDefault();
+  });
+
+  invListEl.addEventListener("pointerdown", (e) => {
+    const wrap = e.target.closest(".swipe-wrap");
+    if (!wrap) return;
+
+    if (state.selectMode && e.target.closest("[data-drag-handle]")) {
+      e.preventDefault();
+      startDrag(wrap, e.clientY, e.pointerId);
+      return;
+    }
+
+    if (e.target.closest("button")) return;
+    cancelHold();
+    holdStartX = e.clientX;
+    holdStartY = e.clientY;
+    const id = Number(wrap.dataset.id);
+
+    if (state.selectMode) {
+      holdTimer = setTimeout(() => {
+        holdTimer = null;
+        startDrag(wrap, holdStartY, e.pointerId);
+      }, 200);
+      return;
+    }
+
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      suppressNextClick = true;
+      state.selectMode = true;
+      state.selectedIds.add(id);
+      if (navigator.vibrate) navigator.vibrate(25);
+      renderInventory();
+    }, 380);
+  });
+
+  // Prevent Android WebView from hijacking an active drag as a page scroll
+  invListEl.addEventListener("touchmove", (e) => {
+    if (dragCard && e.touches.length) {
+      e.preventDefault();
+      updateDrag(e.touches[0].clientY);
+    }
+  }, { passive: false });
+
+  invListEl.addEventListener("touchend", () => {
+    cancelHold();
+    finishDrag();
+  });
+
+  invListEl.addEventListener("pointermove", (e) => {
+    if (dragCard) {
+      e.preventDefault();
+      updateDrag(e.clientY);
+      return;
+    }
+    if (!holdTimer) return;
+    if (Math.hypot(e.clientX - holdStartX, e.clientY - holdStartY) > 14) {
+      cancelHold();
+    }
+  });
+
+  invListEl.addEventListener("pointerup", () => {
+    cancelHold();
+    finishDrag();
+  });
+  invListEl.addEventListener("pointercancel", () => {
+    cancelHold();
+    // On touch devices, touchend handles finishing an active drag
+    if (!dragCard) finishDrag();
+  });
+
+  $("#bulk-select-all-btn").addEventListener("click", () => {
+    const visibleIds = getFilteredInventory().map((i) => i.id);
+    const allSelected = visibleIds.length > 0 && visibleIds.every((id) => state.selectedIds.has(id));
+    if (allSelected) {
+      visibleIds.forEach((id) => state.selectedIds.delete(id));
+    } else {
+      visibleIds.forEach((id) => state.selectedIds.add(id));
+    }
+    renderInventory();
+  });
+
+  // Smooth hold-and-slide drag-to-reorder for Shopping List sections (Out of Stock & Running Low)
+  function attachShopReorder(containerEl) {
+    let sHoldTimer = null;
+    let sStartX = 0;
+    let sStartY = 0;
+    let sCard = null;
+    let sMoved = false;
+    let sOriginY = 0;
+
+    function clearSHold() {
+      if (sHoldTimer) { clearTimeout(sHoldTimer); sHoldTimer = null; }
+    }
+
+    function beginShopDrag(card, y, pointerId) {
+      sCard = card;
+      sMoved = false;
+      sOriginY = y;
+      card.classList.add("dragging");
+      card.style.touchAction = "none";
+      card.style.transform = "translate3d(0, 0, 0) scale(1.02)";
+      if (pointerId != null) {
+        try { card.setPointerCapture(pointerId); } catch {}
+      }
+      if (navigator.vibrate) navigator.vibrate(20);
+    }
+
+    function moveShopDrag(y) {
+      if (!sCard) return;
+      let dy = y - sOriginY;
+      if (Math.abs(dy) > 4) sMoved = true;
+      sCard.style.transform = `translate3d(0, ${dy}px, 0) scale(1.02)`;
+
+      const dragRect = sCard.getBoundingClientRect();
+      const dragMid = dragRect.top + dragRect.height / 2;
+
+      const prev = sCard.previousElementSibling;
+      if (prev && prev.classList.contains("swipe-wrap")) {
+        const prevRect = prev.getBoundingClientRect();
+        if (dragMid < prevRect.top + prevRect.height / 2) {
+          const prevBeforeTop = prevRect.top;
+          const cardBeforeTop = sCard.offsetTop;
+          containerEl.insertBefore(sCard, prev);
+          const cardShift = sCard.offsetTop - cardBeforeTop;
+          sOriginY += cardShift;
+          dy = y - sOriginY;
+          sCard.style.transform = `translate3d(0, ${dy}px, 0) scale(1.02)`;
+          animateSwap(prev, prevBeforeTop - prev.getBoundingClientRect().top);
+          sMoved = true;
+          return;
+        }
+      }
+
+      const next = sCard.nextElementSibling;
+      if (next && next.classList.contains("swipe-wrap")) {
+        const nextRect = next.getBoundingClientRect();
+        if (dragMid > nextRect.top + nextRect.height / 2) {
+          const nextBeforeTop = nextRect.top;
+          const cardBeforeTop = sCard.offsetTop;
+          containerEl.insertBefore(sCard, next.nextSibling);
+          const cardShift = sCard.offsetTop - cardBeforeTop;
+          sOriginY += cardShift;
+          dy = y - sOriginY;
+          sCard.style.transform = `translate3d(0, ${dy}px, 0) scale(1.02)`;
+          animateSwap(next, nextBeforeTop - next.getBoundingClientRect().top);
+          sMoved = true;
+        }
+      }
+    }
+
+    async function endShopDrag() {
+      if (!sCard) return;
+      const card = sCard;
+      const moved = sMoved;
+      sCard = null;
+      sMoved = false;
+
+      card.style.transition = "transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1)";
+      card.style.transform = "translate3d(0, 0, 0) scale(1)";
+      card.style.touchAction = "";
+      setTimeout(() => {
+        card.classList.remove("dragging");
+        card.style.transition = "";
+        card.style.transform = "";
+      }, 165);
+
+      if (!moved) return;
+      suppressNextClick = true;
+
+      const sectionIds = Array.from(containerEl.querySelectorAll(".shop-card")).map((c) => Number(c.dataset.id));
+      const sectionSet = new Set(sectionIds);
+      const byId = new Map(state.items.map((i) => [i.id, i]));
+      // Keep items in their slots relative to the rest of state.items, replacing section order cleanly
+      const iter = sectionIds[Symbol.iterator]();
+      const merged = state.items.map((it) => (sectionSet.has(it.id) ? byId.get(iter.next().value) : it));
+      state.items = merged;
+      try {
+        await api("/api/items/reorder", { method: "POST", body: { ids: state.items.map((i) => i.id) } });
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+
+    containerEl.addEventListener("contextmenu", (e) => {
+      if (e.target.closest(".shop-card")) e.preventDefault();
+    });
+
+    containerEl.addEventListener("pointerdown", (e) => {
+      const wrap = e.target.closest(".swipe-wrap");
+      if (!wrap) return;
+      if (state.shopSelectMode && e.target.closest("[data-drag-handle]")) {
+        e.preventDefault();
+        beginShopDrag(wrap, e.clientY, e.pointerId);
+        return;
+      }
+      if (e.target.closest("button")) return;
+      clearSHold();
+      sStartX = e.clientX;
+      sStartY = e.clientY;
+      const id = Number(wrap.dataset.id);
+      if (state.shopSelectMode) {
+        sHoldTimer = setTimeout(() => {
+          sHoldTimer = null;
+          beginShopDrag(wrap, sStartY, e.pointerId);
+        }, 200);
+        return;
+      }
+      sHoldTimer = setTimeout(() => {
+        sHoldTimer = null;
+        suppressNextClick = true;
+        state.shopSelectMode = true;
+        state.shopSelectedIds.add(id);
+        if (navigator.vibrate) navigator.vibrate(25);
+        renderShopping();
+      }, 380);
+    });
+
+    containerEl.addEventListener("touchmove", (e) => {
+      if (sCard && e.touches.length) {
+        e.preventDefault();
+        moveShopDrag(e.touches[0].clientY);
+      }
+    }, { passive: false });
+
+    containerEl.addEventListener("touchend", () => {
+      clearSHold();
+      endShopDrag();
+    });
+
+    containerEl.addEventListener("pointermove", (e) => {
+      if (sCard) {
+        e.preventDefault();
+        moveShopDrag(e.clientY);
+        return;
+      }
+      if (!sHoldTimer) return;
+      if (Math.hypot(e.clientX - sStartX, e.clientY - sStartY) > 14) {
+        clearSHold();
+      }
+    });
+
+    containerEl.addEventListener("pointerup", () => {
+      clearSHold();
+      endShopDrag();
+    });
+    containerEl.addEventListener("pointercancel", () => {
+      clearSHold();
+      if (!sCard) endShopDrag();
+    });
+  }
+
+  attachShopReorder($("#shop-out"));
+  attachShopReorder($("#shop-low"));
+
+  // Swipe-left-to-delete (Inventory) / remove (Shopping List)
+  let swWrap = null;
+  let swCard = null;
+  let swStartX = 0;
+  let swStartY = 0;
+  let swActive = false;
+  let swDx = 0;
+
+  document.addEventListener("touchstart", (e) => {
+    if (dragCard || e.touches.length !== 1) return;
+    if (e.target.closest("button") || e.target.closest("[data-drag-handle]")) return;
+    const wrap = e.target.closest(".swipe-wrap");
+    if (!wrap) return;
+    swWrap = wrap;
+    swCard = wrap.querySelector(".item-card");
+    swStartX = e.touches[0].clientX;
+    swStartY = e.touches[0].clientY;
+    swActive = false;
+    swDx = 0;
+  }, { passive: true });
+
+  document.addEventListener("touchmove", (e) => {
+    if (!swCard || dragCard || e.touches.length !== 1) return;
+    const dx = e.touches[0].clientX - swStartX;
+    const dy = e.touches[0].clientY - swStartY;
+    if (!swActive) {
+      if (Math.abs(dy) > 14 && Math.abs(dy) > Math.abs(dx)) {
+        swWrap = null; swCard = null;
+        return;
+      }
+      if (dx < -14 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+        swActive = true;
+        cancelHold();
+        swWrap.classList.add("swiping");
+        swCard.style.transition = "none";
+      } else {
+        return;
+      }
+    }
+    e.preventDefault();
+    swDx = Math.min(0, dx);
+    swCard.style.transform = `translate3d(${swDx}px, 0, 0)`;
+  }, { passive: false });
+
+  document.addEventListener("touchend", async () => {
+    if (!swCard) return;
+    const card = swCard;
+    const wrap = swWrap;
+    const active = swActive;
+    const dx = swDx;
+    swCard = null; swWrap = null; swActive = false; swDx = 0;
+    if (!active) return;
+
+    suppressNextClick = true;
+    const threshold = Math.min(130, card.offsetWidth * 0.36);
+    if (dx < -threshold) {
+      const id = Number(wrap.dataset.id);
+      const kind = wrap.dataset.swipeKind;
+      const item = state.items.find((i) => i.id === id);
+      card.style.transition = "transform 180ms ease-out";
+      card.style.transform = "translate3d(-105%, 0, 0)";
+      if (navigator.vibrate) navigator.vibrate(25);
+      setTimeout(async () => {
+        try {
+          if (kind === "shopping" && item) {
+            await api(`/api/items/${id}`, {
+              method: "PATCH",
+              body: {
+                min_quantity: item.quantity === 0 ? 0 : Math.min(item.min_quantity, item.quantity),
+                running_low: false,
+                manual_list: false,
+                in_cart: false,
+                cart_qty: 0,
+              },
+            });
+            toast(`Removed ${item.name} from shopping list`);
+          } else if (item) {
+            await api(`/api/items/${id}`, { method: "DELETE" });
+            toast(`Deleted ${item.name}`);
+          }
+          await refreshItems();
+        } catch (err) {
+          toast(err.message);
+          renderAll();
+        }
+      }, 170);
+    } else {
+      card.style.transition = "transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1)";
+      card.style.transform = "translate3d(0, 0, 0)";
+      setTimeout(() => {
+        wrap.classList.remove("swiping");
+        card.style.transition = "";
+        card.style.transform = "";
+      }, 190);
+    }
+  });
+
+  $("#bulk-cancel-btn").onclick = exitSelectMode;
+
+  $("#bulk-del-btn").addEventListener("click", async () => {
+    const ids = Array.from(state.selectedIds);
+    if (!ids.length) return;
+    try {
+      await Promise.all(ids.map((id) => api(`/api/items/${id}`, { method: "DELETE" })));
+      toast(`Deleted ${ids.length} item${ids.length === 1 ? "" : "s"}`);
+      exitSelectMode();
+      await refreshItems();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("#shop-select-all-btn").addEventListener("click", () => {
+    const visibleIds = state.items.filter((i) => i.on_list && !i.in_cart).map((i) => i.id);
+    const allSel = visibleIds.length > 0 && visibleIds.every((id) => state.shopSelectedIds.has(id));
+    if (allSel) visibleIds.forEach((id) => state.shopSelectedIds.delete(id));
+    else visibleIds.forEach((id) => state.shopSelectedIds.add(id));
+    renderShopping();
+  });
+
+  $("#shop-bulk-cancel-btn").onclick = exitShopSelectMode;
+
+  $("#shop-bulk-del-btn").addEventListener("click", async () => {
+    const ids = Array.from(state.shopSelectedIds);
+    if (!ids.length) return;
+    try {
+      await Promise.all(
+        ids.map((id) => {
+          const it = state.items.find((x) => x.id === id);
+          if (!it) return Promise.resolve();
+          return api(`/api/items/${id}`, {
+            method: "PATCH",
+            body: {
+              min_quantity: it.quantity === 0 ? 0 : Math.min(it.min_quantity, it.quantity),
+              running_low: false,
+              manual_list: false,
+              in_cart: false,
+              cart_qty: 0,
+            },
+          });
+        })
+      );
+      toast(`Removed ${ids.length} item${ids.length === 1 ? "" : "s"} from shopping list`);
+      exitShopSelectMode();
+      await refreshItems();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  // Inventory & Shopping card actions (plus tap-outside-list to exit select mode)
   document.addEventListener("click", async (e) => {
+    if (suppressNextClick) { suppressNextClick = false; return; }
+
+    if (state.selectMode && !e.target.closest("#inv-list") && !e.target.closest("#select-bar")) {
+      exitSelectMode();
+    }
+    if (
+      state.shopSelectMode &&
+      !e.target.closest("#shop-out") &&
+      !e.target.closest("#shop-low") &&
+      !e.target.closest("#shop-select-bar")
+    ) {
+      exitShopSelectMode();
+    }
+
     const actionEl = e.target.closest("[data-action]");
     if (!actionEl) return;
     const card = actionEl.closest("[data-id]");
@@ -967,6 +1717,20 @@
     if (!item) return;
 
     const act = actionEl.dataset.action;
+    if (act === "toggle-select") {
+      if (state.selectedIds.has(id)) state.selectedIds.delete(id);
+      else state.selectedIds.add(id);
+      if (state.selectedIds.size === 0) exitSelectMode();
+      else renderInventory();
+      return;
+    }
+    if (act === "shop-toggle-select") {
+      if (state.shopSelectedIds.has(id)) state.shopSelectedIds.delete(id);
+      else state.shopSelectedIds.add(id);
+      if (state.shopSelectedIds.size === 0) exitShopSelectMode();
+      else renderShopping();
+      return;
+    }
     try {
       if (act === "edit") {
         openItemModal(item);
@@ -977,7 +1741,10 @@
         if (res.item.on_list && !item.on_list) toast(`${item.name} added to shopping list`);
       } else if (act === "out") {
         await api(`/api/items/${id}/mark-out`, { method: "POST" });
-        toast(`${item.name} marked out → added to shopping list`);
+        toast(`${item.name} marked out → Out of Stock list`);
+      } else if (act === "toggle-low") {
+        const res = await api(`/api/items/${id}/toggle-low`, { method: "POST" });
+        toast(res.item.running_low ? `${item.name} → Running Low list` : `${item.name} cleared from Running Low`);
       } else if (act === "cart-on") {
         await api(`/api/items/${id}`, { method: "PATCH", body: { in_cart: true, cart_qty: item.needed || 1 } });
       } else if (act === "cart-off") {
@@ -990,9 +1757,43 @@
         } else {
           await api(`/api/items/${id}`, { method: "PATCH", body: { cart_qty: item.cart_qty - 1 } });
         }
+      } else if (act === "need-inc") {
+        await api(`/api/items/${id}`, { method: "PATCH", body: { need_qty: (item.needed || 1) + 1 } });
+      } else if (act === "need-dec") {
+        await api(`/api/items/${id}`, { method: "PATCH", body: { need_qty: Math.max(1, (item.needed || 1) - 1) } });
       } else if (act === "quick-restock") {
         await api(`/api/items/${id}/adjust`, { method: "POST", body: { delta: item.needed || 1 } });
         toast(`Restocked ${item.name}`);
+      } else if (act === "dismiss-list") {
+        await api(`/api/items/${id}`, {
+          method: "PATCH",
+          body: {
+            min_quantity: item.quantity === 0 ? 0 : Math.min(item.min_quantity, item.quantity),
+            running_low: false,
+            manual_list: false,
+            in_cart: false,
+            cart_qty: 0,
+          },
+        });
+        toast(`Removed ${item.name} from shopping list`);
+      } else if (act === "delete-item") {
+        if (actionEl.dataset.armed !== "1") {
+          actionEl.dataset.armed = "1";
+          actionEl.textContent = "Delete?";
+          actionEl.classList.remove("ghost");
+          actionEl.classList.add("danger");
+          setTimeout(() => {
+            if (actionEl.isConnected && actionEl.dataset.armed === "1") {
+              actionEl.dataset.armed = "";
+              actionEl.innerHTML = TRASH_SVG;
+              actionEl.classList.remove("danger");
+              actionEl.classList.add("ghost");
+            }
+          }, 3000);
+          return;
+        }
+        await api(`/api/items/${id}`, { method: "DELETE" });
+        toast(`Deleted ${item.name}`);
       }
       await refreshItems();
     } catch (err) {
@@ -1000,26 +1801,7 @@
     }
   });
 
-  // Shopping quick-add & checkout
-  $("#quick-add-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const name = $("#quick-add-input").value.trim();
-    if (!name) return;
-    try {
-      await api("/api/shopping/quick-add", { method: "POST", body: { name } });
-      $("#quick-add-input").value = "";
-      toast(`Added ${name} to shopping list`);
-      await refreshItems();
-    } catch (err) {
-      toast(err.message);
-    }
-  });
-
-  $("#shop-scan-btn").onclick = () => {
-    setTab("scan");
-    $("#sub-barcode-btn").click();
-  };
-
+  // Shopping checkout
   $("#checkout-btn").addEventListener("click", async () => {
     try {
       const res = await api("/api/shopping/checkout", { method: "POST" });
@@ -1062,11 +1844,241 @@
     handleBarcode(val);
   });
 
-  // Receipt OCR flow
+  // Receipt OCR flow (uses on-device ML Kit + spatial line parser on Android; server fallback on web)
+  const RECEIPT_SKIP = [
+    /\b(sub\s*t[o0]t[aei1l]l|t[o0]t[aei1l]l|t[a4]x|sales\s*tax|balance|change|cash|tender|amount\s*due|payment\s*amount|cash\s*back)\b/i,
+    /\b(visa|mastercard|amex|discover|debit|credit|eft|chip|auth|approval|aid|tvr|tsi|contactless|card\s*#)\b/i,
+    /\b(thank\s*you|welcome|store\s*#|cashier|register|terminal|trans|receipt|member|rewards|savings|you\s*saved|sale\s*savings)\b/i,
+    /\b(points|earned|available|items\s*sold|price\s+you\s+pay|for\s+u\s+questions|return\s*policy|survey|www\.|http|\.com|tel:|phone|fax|order\s*#|ref\s*#)\b/i,
+    /^\s*(grocery|produce|dairy|meat|bakery|deli|frozen|albertsons|walmart|kroger|target|heb|costco)\s*$/i,
+    /^\s*[\d\s\-/:\.#*%]+$/,
+    /\d{1,2}\/\d{1,2}\/\d{2,4}/,
+    /\d{1,2}:\d{2}\s*(am|pm)?/i,
+    /x{4,}|\*{4,}/i,
+  ];
+
+  const RECEIPT_ABBREV = [
+    [/\bRB\b/gi, "Red Bull"],
+    [/\bSGR\b/gi, "Sugar"],
+    [/\bSF\b/gi, "Sugarfree"],
+    [/\bSugar\s+Fee\b/gi, "Sugar Free"],
+    [/\bWil0\b/gi, "Wild"],
+    [/\bWNTR\b/gi, "Winter"],
+    [/\bWTRMLN\b/gi, "Watermelon"],
+    [/\bSTRWBRY\b/gi, "Strawberry"],
+    [/\bTROP\b/gi, "Tropical"],
+    [/\bAMB(ER)?\b/gi, "Amber"],
+    [/\bGV\b/gi, "Great Value"],
+    [/\bORG\b/gi, "Organic"],
+    [/\bMLK\b/gi, "Milk"],
+    [/\bCHKN\b/gi, "Chicken"],
+    [/\bBRST\b/gi, "Breast"],
+    [/\bPT\b/gi, "Paper Towels"],
+    [/\bTP\b/gi, "Toilet Paper"],
+  ];
+
+  function editDistance(a, b) {
+    if (Math.abs(a.length - b.length) > 2) return 3;
+    const dp = Array.from({ length: a.length + 1 }, (_, i) => i);
+    for (let j = 1; j <= b.length; j++) {
+      let prev = dp[0];
+      dp[0] = j;
+      for (let i = 1; i <= a.length; i++) {
+        const tmp = dp[i];
+        dp[i] = Math.min(dp[i] + 1, dp[i - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+        prev = tmp;
+      }
+    }
+    return dp[a.length];
+  }
+
+  function isFooterStopLine(ln) {
+    const words = ln.toLowerCase().replace(/[^a-z\s]/g, " ").trim().split(/\s+/).filter(Boolean);
+    if (!words.length) return false;
+    const stopWords = ["subtotal", "total", "tax", "balance", "payment", "change"];
+    const first = words[0];
+    return stopWords.some((sw) => first === sw || (first.length >= 4 && editDistance(first, sw) <= 1));
+  }
+
+  function parseReceiptLinesLocally(lines) {
+    const items = [];
+    let pendingQty = null;
+    const byBarcode = new Map(state.items.filter((i) => i.barcode).map((i) => [i.barcode, i]));
+
+    for (const raw of lines) {
+      const ln = String(raw || "").trim();
+      if (ln.length < 3) continue;
+      // Stop parsing once we hit the Subtotal / Tax / Total footer after reading at least 1 item
+      if (items.length > 0 && isFooterStopLine(ln)) break;
+      if (RECEIPT_SKIP.some((p) => p.test(ln))) continue;
+
+      const mAt = ln.match(/(\d+)\s*@\s*\$?\d+\.\d{2}/);
+      if (mAt && !/[A-Za-z]{3,}/.test(ln)) {
+        const q = Math.max(1, Math.min(99, Number(mAt[1]) || 1));
+        if (items.length && items[items.length - 1].quantity === 1) {
+          items[items.length - 1].quantity = q;
+        } else {
+          pendingQty = q;
+        }
+        continue;
+      }
+
+      // Match 1 or 2 trailing prices (e.g. "3.59  2.99 T" on Albertsons/Kroger receipts)
+      const mPrice = ln.match(/^(.*?)\s+(?:(?:\$?\s*-?\d+\.\d{2})\s*[A-Za-z]?\s*){1,2}$/);
+      if (!mPrice) continue;
+      if (/-\d+\.\d{2}/.test(ln)) continue;
+      let body = mPrice[1].trim();
+
+      let qty = pendingQty || 1;
+      pendingQty = null;
+      const mQty = body.match(/^\s*(\d+)\s*(?:x|X|@|\*)\s+(.+)$/);
+      if (mQty) {
+        qty = Math.max(1, Math.min(99, Number(mQty[1]) || 1));
+        body = mQty[2].trim();
+      }
+
+      // Extract leading 6-14 char UPC/SKU (tolerates OCR digit lookalikes like G->6, O->0, I/l->1, S->5, B->8)
+      let receiptBarcode = "";
+      const mLeadTok = body.match(/^\s*([A-Za-z0-9|-]{6,16})\s+(.+)$/);
+      if (mLeadTok) {
+        const tok = mLeadTok[1].replace(/-/g, "");
+        const digitCount = (tok.match(/\d/g) || []).length;
+        if (tok.length >= 6 && tok.length <= 14 && digitCount >= Math.ceil(tok.length * 0.75)) {
+          const fixed = tok
+            .replace(/[Gg]/g, "6")
+            .replace(/[OoDQ]/g, "0")
+            .replace(/[Il|]/g, "1")
+            .replace(/[Ss]/g, "5")
+            .replace(/[B]/g, "8")
+            .replace(/[Zz]/g, "2")
+            .replace(/\D/g, "");
+          if (fixed.length >= 6 && fixed.length <= 14) {
+            receiptBarcode = fixed;
+            body = mLeadTok[2];
+          }
+        }
+      }
+      if (!receiptBarcode) {
+        const mSku = body.match(/^\s*([\d][\d\s-]{5,15}[\d])\s+(.+)$/);
+        if (mSku) {
+          const digits = mSku[1].replace(/\D/g, "");
+          if (digits.length >= 6 && digits.length <= 14) {
+            receiptBarcode = digits;
+            body = mSku[2];
+          }
+        }
+      }
+
+      body = body.replace(/^\s*\d{4,14}\s+/, "").replace(/\b\d{6,14}\b/g, "");
+      body = body.replace(/[^A-Za-z0-9\s&'/%.-]/g, " ").replace(/\s+/g, " ").trim();
+      if (body.length < 2 || !/[A-Za-z]{2,}/.test(body)) continue;
+      if (body === body.toUpperCase() && body.length > 3) {
+        body = body.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+      }
+      for (const [re, rep] of RECEIPT_ABBREV) {
+        body = body.replace(re, rep);
+      }
+
+      // 1. Exact barcode match first (100% deterministic!)
+      let matched = receiptBarcode ? (byBarcode.get(receiptBarcode) || null) : null;
+      // 2. Fallback to fuzzy token match
+      if (!matched) {
+        const qTokens = new Set(body.toLowerCase().match(/[a-z0-9]+/g) || []);
+        let best = null;
+        let bestScore = 0;
+        for (const cand of state.items) {
+          const cTokens = new Set(cand.name.toLowerCase().match(/[a-z0-9]+/g) || []);
+          let inter = 0;
+          qTokens.forEach((t) => { if (cTokens.has(t)) inter++; });
+          const score = inter / Math.max(qTokens.size + cTokens.size - inter, 1);
+          if (score > bestScore) { bestScore = score; best = cand; }
+        }
+        matched = bestScore >= 0.45 ? best : null;
+      }
+
+      items.push({
+        checked: true,
+        name: matched ? matched.name : body,
+        quantity: qty,
+        barcode: receiptBarcode,
+        matched_item_id: matched ? matched.id : null,
+      });
+    }
+    return items;
+  }
+
+  window.__onNativeReceiptLines = (jsonStr) => {
+    try {
+      const lines = JSON.parse(jsonStr);
+      // Instant (<10ms) on-device UPC + fuzzy-stop parser — no waiting on slow server LLM cold-starts
+      state.receiptRows = parseReceiptLinesLocally(lines);
+      if (!state.receiptRows.length) {
+        $("#receipt-status").textContent = "No line items detected on-device. You can add rows manually below.";
+      } else {
+        $("#receipt-status").textContent = `Found ${state.receiptRows.length} items. Review and confirm below.`;
+      }
+      renderReceiptRows();
+      $("#receipt-review").classList.remove("hidden");
+    } catch (err) {
+      $("#receipt-status").textContent = `Parse error: ${err.message}`;
+    }
+  };
+
+  window.__onNativeReceiptError = (msg) => {
+    $("#receipt-status").textContent = msg || "Could not read receipt";
+  };
+
+  const hasNativeReceipt = Boolean(window.PantryNative && typeof window.PantryNative.snapReceipt === "function");
+  if (hasNativeReceipt) {
+    $("#receipt-web-actions").classList.add("hidden");
+    $("#receipt-native-actions").classList.remove("hidden");
+  }
+
+  $("#receipt-dropzone").addEventListener("click", (e) => {
+    if (hasNativeReceipt) {
+      e.preventDefault();
+      $("#receipt-status").textContent = "Opening camera...";
+      $("#receipt-review").classList.add("hidden");
+      window.PantryNative.snapReceipt();
+    }
+  });
+
+  $("#receipt-snap-btn").addEventListener("click", () => {
+    $("#receipt-status").textContent = "Opening camera...";
+    $("#receipt-review").classList.add("hidden");
+    window.PantryNative.snapReceipt();
+  });
+
+  $("#receipt-pick-btn").addEventListener("click", () => {
+    $("#receipt-status").textContent = "Opening gallery...";
+    $("#receipt-review").classList.add("hidden");
+    window.PantryNative.pickReceipt();
+  });
+
+  $("#receipt-file").addEventListener("change", () => {
+    const file = $("#receipt-file").files[0];
+    const zone = $("#receipt-dropzone");
+    if (file) {
+      zone.classList.add("has-file");
+      $("#receipt-file-label").textContent = file.name;
+      $("#receipt-file-sub").textContent = `${Math.max(1, Math.round(file.size / 1024))} KB • Tap to change`;
+    } else {
+      zone.classList.remove("has-file");
+      $("#receipt-file-label").textContent = "Snap or choose a receipt photo";
+      $("#receipt-file-sub").textContent = "JPG, PNG, or HEIC";
+    }
+  });
+
   $("#receipt-scan-btn").addEventListener("click", async () => {
+    if (window.PantryNative && typeof window.PantryNative.scanReceipt === "function") {
+      $("#receipt-status").textContent = "Scanning receipt on-device...";
+      $("#receipt-review").classList.add("hidden");
+      window.PantryNative.scanReceipt();
+      return;
+    }
     const file = $("#receipt-file").files[0];
     if (!file) { toast("Pick or snap a receipt photo first"); return; }
-    $("#receipt-status").textContent = "Reading receipt locally with Tesseract OCR...";
+    $("#receipt-status").textContent = "Reading receipt...";
     $("#receipt-review").classList.add("hidden");
     try {
       const fd = new FormData();
@@ -1078,10 +2090,11 @@
         quantity: it.quantity || 1,
         matched_item_id: it.matched_item_id || null,
       }));
+      const via = res.engine === "vision" ? " (local vision model)" : " (Tesseract OCR)";
       if (!state.receiptRows.length) {
-        $("#receipt-status").textContent = "No line items detected. You can still add rows manually below.";
+        $("#receipt-status").textContent = `No line items detected${via}. You can still add rows manually below.`;
       } else {
-        $("#receipt-status").textContent = `Found ${state.receiptRows.length} items. Uncheck anything you don't want and confirm.`;
+        $("#receipt-status").textContent = `Found ${state.receiptRows.length} items${via}. Review and confirm below.`;
       }
       renderReceiptRows();
       $("#receipt-review").classList.remove("hidden");
@@ -1105,13 +2118,16 @@
     const entries = [];
     $$("#receipt-rows .receipt-row").forEach((rowEl) => {
       if (!rowEl.querySelector(".r-check").checked) return;
+      const idx = Number(rowEl.dataset.idx);
       const name = rowEl.querySelector(".r-name").value.trim();
       const qty = Math.max(1, Number(rowEl.querySelector(".r-qty").value) || 1);
       const matchVal = rowEl.querySelector(".r-match").value;
+      const barcode = (state.receiptRows[idx] && state.receiptRows[idx].barcode) || "";
       if (!name && !matchVal) return;
       entries.push({
         name: name || "Item",
         quantity: qty,
+        barcode,
         matched_item_id: matchVal ? Number(matchVal) : null,
       });
     });
@@ -1122,6 +2138,9 @@
       $("#receipt-review").classList.add("hidden");
       $("#receipt-status").textContent = `Restocked ${res.applied_count} items.`;
       $("#receipt-file").value = "";
+      $("#receipt-dropzone").classList.remove("has-file");
+      $("#receipt-file-label").textContent = "Snap or choose a receipt photo";
+      $("#receipt-file-sub").textContent = "JPG, PNG, or HEIC";
       await refreshItems();
     } catch (err) {
       toast(err.message);
@@ -1147,7 +2166,12 @@
 
   $("#members-list").addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-del-member]");
-    if (!btn || !confirm("Remove this member?")) return;
+    if (!btn) return;
+    if (btn.dataset.armed !== "1") {
+      btn.dataset.armed = "1";
+      btn.textContent = "Confirm?";
+      return;
+    }
     try {
       await api(`/api/members/${btn.dataset.delMember}`, { method: "DELETE" });
       toast("Member removed");

@@ -47,7 +47,7 @@
         </div>
         <div class="form-group">
           <label for="setup-pass">Password</label>
-          <input id="setup-pass" type="password" placeholder="At least 4 characters" autocomplete="new-password" minlength="4" required />
+          <input id="setup-pass" type="password" placeholder="At least 10 characters" autocomplete="new-password" minlength="10" required />
         </div>
         <button type="submit" class="primary" style="width:100%">Create Household</button>
       </form>
@@ -81,7 +81,7 @@
         </div>
         <div class="form-group">
           <label for="join-pass">Password</label>
-          <input id="join-pass" type="password" placeholder="At least 4 characters" autocomplete="new-password" minlength="4" required />
+          <input id="join-pass" type="password" placeholder="At least 10 characters" autocomplete="new-password" minlength="10" required />
         </div>
         <button type="submit" class="primary" style="width:100%">Join Household</button>
         <div style="text-align:center;margin-top:12px">
@@ -114,6 +114,14 @@
     <main class="main">
       <!-- INVENTORY TAB -->
       <section id="tab-inventory">
+        <div id="select-bar" class="select-bar hidden">
+          <strong id="select-count">0 selected</strong>
+          <div class="select-actions">
+            <button type="button" id="bulk-select-all-btn" class="small">Select All</button>
+            <button type="button" id="bulk-del-btn" class="danger small">Delete</button>
+            <button type="button" id="bulk-cancel-btn" class="ghost small">Done</button>
+          </div>
+        </div>
         <div class="toolbar">
           <input id="inv-search" type="search" placeholder="Search groceries, toiletries, barcodes..." />
           <button id="add-item-btn" class="primary">+ Add Item</button>
@@ -124,24 +132,31 @@
 
       <!-- SHOPPING TAB -->
       <section id="tab-shopping" class="hidden">
-        <form id="quick-add-form" class="toolbar">
-          <input id="quick-add-input" type="text" placeholder="Quick add to shopping list (e.g. Paper Towels)..." />
-          <button type="submit" class="primary">+ Add</button>
-          <button type="button" id="shop-scan-btn">Scan</button>
-        </form>
-        <div id="checkout-bar" class="checkout-bar hidden">
-          <div>
-            <strong id="checkout-count">0 items in cart</strong>
-            <div style="font-size:12.5px;color:var(--muted)">Adds them back into inventory &amp; clears the list</div>
+        <div id="shop-select-bar" class="select-bar hidden">
+          <strong id="shop-select-count">0 selected</strong>
+          <div class="select-actions">
+            <button type="button" id="shop-select-all-btn" class="small">Select All</button>
+            <button type="button" id="shop-bulk-del-btn" class="danger small">Remove</button>
+            <button type="button" id="shop-bulk-cancel-btn" class="ghost small">Done</button>
           </div>
-          <button id="checkout-btn" class="primary">Finish Trip &amp; Restock</button>
         </div>
-        <div id="shop-to-buy-head" class="section-head hidden"><span>To Buy</span><span id="shop-to-buy-count"></span></div>
-        <div id="shop-to-buy" class="item-list"></div>
+        <div class="toolbar">
+          <input id="shop-search" type="search" placeholder="Search shopping list..." />
+          <button type="button" id="shop-add-item-btn" class="primary">+ Add Item</button>
+        </div>
+        <div id="shop-chips" class="chips"></div>
+        <div id="shop-out-head" class="section-head hidden"><span style="color:var(--red)">Out of Stock</span><span id="shop-out-count"></span></div>
+        <div id="shop-out" class="item-list"></div>
+        <div id="shop-low-head" class="section-head hidden"><span style="color:var(--amber)">Running Low</span><span id="shop-low-count"></span></div>
+        <div id="shop-low" class="item-list"></div>
         <div id="shop-cart-head" class="section-head hidden"><span>In Cart</span><span id="shop-cart-count"></span></div>
         <div id="shop-cart" class="item-list"></div>
         <div id="shop-empty" class="empty-state hidden">
           Shopping list is empty. Everything is stocked!
+        </div>
+        <div id="checkout-bar" class="checkout-bar hidden">
+          <strong id="checkout-count">0 in cart</strong>
+          <button id="checkout-btn" class="primary small">Finish Trip &amp; Restock</button>
         </div>
       </section>
 
@@ -149,7 +164,7 @@
       <section id="tab-scan" class="hidden">
         <div class="seg">
           <button id="sub-barcode-btn" class="active">Barcode Scanner</button>
-          <button id="sub-receipt-btn">Receipt Batch Scan</button>
+          <button id="sub-receipt-btn">Receipt Scan</button>
         </div>
 
         <!-- Barcode sub-panel -->
@@ -175,11 +190,20 @@
 
         <!-- Receipt sub-panel -->
         <div id="scan-receipt-panel" class="panel hidden">
-          <h2>Receipt Batch Scan</h2>
+          <h2>Receipt Scan</h2>
           <p class="sub">Snap or upload a receipt photo to extract items and match them against your inventory.</p>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <input id="receipt-file" type="file" accept="image/*" capture="environment" style="max-width:300px" />
-            <button id="receipt-scan-btn" class="primary">Read Receipt</button>
+          <input id="receipt-file" type="file" accept="image/*" capture="environment" class="hidden" />
+          <label for="receipt-file" id="receipt-dropzone" class="upload-zone">
+            <span class="upload-icon">🧾</span>
+            <strong id="receipt-file-label">Snap or choose a receipt photo</strong>
+            <span id="receipt-file-sub" class="upload-sub">JPG, PNG, or HEIC</span>
+          </label>
+          <div id="receipt-web-actions" style="margin-top:12px;display:flex;gap:8px">
+            <button id="receipt-scan-btn" class="primary" style="width:100%">Read Receipt</button>
+          </div>
+          <div id="receipt-native-actions" class="hidden" style="margin-top:12px;display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <button id="receipt-snap-btn" type="button" class="primary">📷 Snap Photo</button>
+            <button id="receipt-pick-btn" type="button">🖼️ Choose Photo</button>
           </div>
           <div id="receipt-status" style="margin-top:10px;font-size:13.5px;color:var(--muted)"></div>
           <div id="receipt-review" class="hidden" style="margin-top:14px">
@@ -220,7 +244,7 @@
               </div>
               <div class="form-group">
                 <label>Password</label>
-                <input id="mem-pass" type="password" minlength="4" required />
+                <input id="mem-pass" type="password" placeholder="At least 10 characters" minlength="10" required />
               </div>
             </div>
             <button type="submit">Add Member</button>
@@ -266,15 +290,9 @@
           <label for="f-name">Item Name</label>
           <input id="f-name" type="text" placeholder="Whole Milk, Toothpaste, Paper Towels..." required />
         </div>
-        <div class="form-row">
-          <div class="form-group">
-            <label for="f-cat">Category</label>
-            <select id="f-cat"></select>
-          </div>
-          <div class="form-group">
-            <label for="f-loc">Location</label>
-            <select id="f-loc"></select>
-          </div>
+        <div class="form-group">
+          <label for="f-cat">Category</label>
+          <select id="f-cat"></select>
         </div>
         <div class="form-row">
           <div class="form-group">

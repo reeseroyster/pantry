@@ -24,12 +24,13 @@ Self-hosted household inventory and shopping list app. Track groceries and toile
 
 ## How it works
 
-- **Inventory to shopping list**: Every item has a current quantity and a minimum threshold (default `1`). Tap `-` or **Out** when you use something up. When stock drops below the threshold, the item moves onto the shopping list automatically with the needed quantity.
-- **Shopping cart**: Tap items as you put them in your cart, then hit **Finish Trip & Restock** to add them back into inventory and clear the list.
-- **Barcode scanning**: Uses your phone camera (`html5-qrcode`, bundled locally) in three modes: add to cart, restock `+1`, or mark used `-1`. Scanning an unknown barcode opens a save form once and matches it automatically afterward.
-- **Receipt batch scan**: Snap or upload a receipt photo. Local Tesseract OCR extracts the line items, fuzzy-matches them against your catalog, and shows a review checklist before restocking the batch.
-- **Family sharing**: Create household logins with plain usernames (no email required) or generate a 7-day invite link. Updates sync live across connected devices over Server-Sent Events.
-- **Mobile modes**: The Android and iOS apps can connect to any self-hosted Pantry server or run completely offline on the phone.
+- **Inventory to shopping list**: Every item tracks quantity and a minimum threshold (default `1`). Tap **Low** when something like a jug of milk is running low, or tap **Out** when it is gone. The Shopping tab splits items into **Out of Stock** on top and **Running Low** below, with dynamic filter chips and a `− N +` needed stepper.
+- **Shopping cart**: Tap anywhere on a shopping card to check it into your cart, then hit **Finish Trip & Restock** in the floating bottom bar to add everything back into inventory.
+- **Gestures & organization**: Long-press any item on Inventory or Shopping to enter Select Mode (`Select All`, `Delete`/`Remove`, and smooth drag-to-reorder). Swipe left on any card to delete or remove it. Tap the gear icon (`⚙`) to edit item settings.
+- **Barcode scanning**: Android uses native CameraX + offline Google ML Kit for instant barcode scanning with Flash toggle. Browser/PWA uses local `html5-qrcode`.
+- **Receipt Scan**: Snap or pick a receipt photo. On Android, offline ML Kit reads the receipt (including sideways or tilted photos), extracts printed UPC barcodes to match and learn items automatically, stops cleanly at totals, and opens a review checklist.
+- **Family sharing**: Create household logins with plain usernames and strong passwords (10+ characters) or generate a 7-day invite link. Updates sync live over Server-Sent Events.
+- **Mobile modes**: The Android and iOS apps connect to any self-hosted Pantry server or run completely offline on the phone.
 
 ## Run the server
 
@@ -63,7 +64,9 @@ docker run -d --name pantry -p 8080:8080 -v pantry_data:/data pantry
 
 ### Android
 
-Download the prebuilt APK from [Releases](https://github.com/reeseroyster/pantry/releases/latest), or build from source (requires JDK 17+ and Android SDK):
+Download `pantry-android.apk` from [Releases](https://github.com/reeseroyster/pantry/releases/latest), or track automatic updates with [Obtainium](https://github.com/ImranR98/Obtainium) by adding `https://github.com/reeseroyster/pantry`.
+
+To build from source (requires JDK 17+ and Android SDK):
 
 ```bash
 cd mobile/android

@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from receipt_ocr import parse_receipt_image
+from receipt_ocr import clean_receipt_lines, parse_receipt_image
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
@@ -213,6 +213,17 @@ def init_db() -> None:
         conn.execute(
             "INSERT OR IGNORE INTO settings(key, value) VALUES ('household_name', 'My Household')"
         )
+        # Migration: add sort_order and running_low columns if missing on existing DBs
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(items)").fetchall()]
+        if "sort_order" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
+            rows = conn.execute("SELECT id FROM items ORDER BY LOWER(name) ASC").fetchall()
+            for idx, r in enumerate(rows):
+                conn.execute("UPDATE items SET sort_order = ? WHERE id = ?", (idx, r[0]))
+        if "running_low" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN running_low INTEGER NOT NULL DEFAULT 0")
+        if "need_qty" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN need_qty INTEGER NOT NULL DEFAULT 0")
         conn.commit()
 
 
@@ -245,9 +256,14 @@ def serialize_item(row: sqlite3.Row) -> dict[str, Any]:
     qty = int(row["quantity"])
     min_q = int(row["min_quantity"])
     manual = bool(row["manual_list"])
+    running_low_flag = bool(row["running_low"]) if "running_low" in row.keys() else False
+    custom_need = int(row["need_qty"]) if "need_qty" in row.keys() else 0
     shortage = max(0, min_q - qty)
-    on_list = shortage > 0 or manual
-    needed = shortage if shortage > 0 else (1 if manual else 0)
+    is_out = qty == 0 and (min_q > 0 or manual)
+    is_running_low = qty > 0 and (running_low_flag or shortage > 0)
+    on_list = is_out or is_running_low or manual
+    default_needed = shortage if shortage > 0 else (1 if (running_low_flag or manual) else 0)
+    needed = custom_need if (on_list and custom_need > 0) else default_needed
     return {
         "id": row["id"],
         "name": row["name"],
@@ -258,11 +274,14 @@ def serialize_item(row: sqlite3.Row) -> dict[str, Any]:
         "unit": row["unit"],
         "barcode": row["barcode"] or "",
         "manual_list": manual,
+        "running_low": running_low_flag,
         "in_cart": bool(row["in_cart"]),
         "cart_qty": int(row["cart_qty"]),
         "notes": row["notes"],
+        "sort_order": int(row["sort_order"]) if "sort_order" in row.keys() else 0,
         "on_list": on_list,
-        "low_stock": shortage > 0,
+        "is_out": is_out,
+        "low_stock": is_running_low,
         "needed": needed,
         "updated_by": row["updated_by"],
         "updated_at": row["updated_at"],
@@ -339,11 +358,24 @@ def create_session(conn: sqlite3.Connection, user_id: int) -> str:
 
 # ---------- Schemas ----------
 
+def validate_password(password: str) -> None:
+    if len(password) < 10:
+        raise HTTPException(status_code=422, detail="Password must be at least 10 characters")
+    if len(password) < 12:
+        has_letter = any(c.isalpha() for c in password)
+        has_digit = any(c.isdigit() for c in password)
+        if not (has_letter and has_digit):
+            raise HTTPException(
+                status_code=422,
+                detail="Use at least 10 characters with a letter and a number, or a 12+ character passphrase",
+            )
+
+
 class SetupRequest(BaseModel):
     household_name: str = Field(default="My Household", min_length=1, max_length=80)
     username: str = Field(..., min_length=2, max_length=32)
     display_name: str = Field(default="", max_length=50)
-    password: str = Field(..., min_length=4, max_length=128)
+    password: str = Field(..., min_length=10, max_length=128)
 
 
 class LoginRequest(BaseModel):
@@ -355,13 +387,13 @@ class JoinRequest(BaseModel):
     invite_code: str = Field(..., min_length=4, max_length=32)
     username: str = Field(..., min_length=2, max_length=32)
     display_name: str = Field(default="", max_length=50)
-    password: str = Field(..., min_length=4, max_length=128)
+    password: str = Field(..., min_length=10, max_length=128)
 
 
 class CreateMemberRequest(BaseModel):
     username: str = Field(..., min_length=2, max_length=32)
     display_name: str = Field(default="", max_length=50)
-    password: str = Field(..., min_length=4, max_length=128)
+    password: str = Field(..., min_length=10, max_length=128)
     role: str = Field(default="member")
 
 
@@ -386,6 +418,8 @@ class ItemUpdate(BaseModel):
     unit: str | None = Field(default=None, max_length=24)
     barcode: str | None = Field(default=None, max_length=64)
     manual_list: bool | None = None
+    running_low: bool | None = None
+    need_qty: int | None = Field(default=None, ge=0, le=999)
     in_cart: bool | None = None
     cart_qty: int | None = Field(default=None, ge=0, le=999)
     notes: str | None = Field(default=None, max_length=300)
@@ -393,6 +427,10 @@ class ItemUpdate(BaseModel):
 
 class AdjustRequest(BaseModel):
     delta: int = Field(..., ge=-999, le=999)
+
+
+class ReorderRequest(BaseModel):
+    ids: list[int]
 
 
 class QuickAddShoppingRequest(BaseModel):
@@ -411,12 +449,17 @@ class ReceiptCommitEntry(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     quantity: int = Field(default=1, ge=1, le=999)
     matched_item_id: int | None = None
+    barcode: str = Field(default="", max_length=64)
     category: str = Field(default="Groceries", max_length=40)
     location: str = Field(default="Pantry", max_length=40)
 
 
 class ReceiptCommitRequest(BaseModel):
     entries: list[ReceiptCommitEntry]
+
+
+class ReceiptCleanLinesRequest(BaseModel):
+    lines: list[str]
 
 
 # ---------- Health & Auth ----------
@@ -467,6 +510,7 @@ def auth_status(session_token: str | None = Depends(extract_token)) -> dict[str,
 
 @app.post("/api/auth/setup", status_code=201)
 def auth_setup(body: SetupRequest, request: Request, response: Response) -> dict[str, Any]:
+    validate_password(body.password)
     uname = body.username.strip().lower()
     if not uname.replace("_", "").replace("-", "").isalnum():
         raise HTTPException(status_code=422, detail="Username must be letters, numbers, - or _")
@@ -533,6 +577,7 @@ def auth_logout(
 @app.post("/api/auth/join", status_code=201)
 async def auth_join(body: JoinRequest, request: Request, response: Response) -> dict[str, Any]:
     ip = check_auth_rate_limit(request)
+    validate_password(body.password)
     code = body.invite_code.strip().upper()
     uname = body.username.strip().lower()
     if not uname.replace("_", "").replace("-", "").isalnum():
@@ -592,6 +637,7 @@ def list_members(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]
 async def create_member(
     body: CreateMemberRequest, admin: dict[str, Any] = Depends(require_admin)
 ) -> dict[str, Any]:
+    validate_password(body.password)
     uname = body.username.strip().lower()
     if not uname.replace("_", "").replace("-", "").isalnum():
         raise HTTPException(status_code=422, detail="Username must be letters, numbers, - or _")
@@ -643,7 +689,7 @@ def create_invite(admin: dict[str, Any] = Depends(require_admin)) -> dict[str, A
 @app.get("/api/items")
 def list_items(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
     with get_db() as conn:
-        rows = conn.execute("SELECT * FROM items ORDER BY LOWER(name) ASC").fetchall()
+        rows = conn.execute("SELECT * FROM items ORDER BY sort_order ASC, LOWER(name) ASC").fetchall()
         activity = [
             dict(r)
             for r in conn.execute(
@@ -651,6 +697,17 @@ def list_items(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
             ).fetchall()
         ]
     return {"items": [serialize_item(r) for r in rows], "activity": activity}
+
+
+@app.post("/api/items/reorder")
+async def reorder_items(
+    body: ReorderRequest, user: dict[str, Any] = Depends(current_user)
+) -> dict[str, bool]:
+    with get_db() as conn:
+        for idx, item_id in enumerate(body.ids):
+            conn.execute("UPDATE items SET sort_order = ? WHERE id = ?", (idx, item_id))
+    await broadcast("items_updated", {"reordered": True})
+    return {"ok": True}
 
 
 @app.post("/api/items", status_code=201)
@@ -704,7 +761,7 @@ async def update_item(
         for k, v in data.items():
             if k == "barcode":
                 updates["barcode"] = (v or "").strip() or None
-            elif k in ("manual_list", "in_cart"):
+            elif k in ("manual_list", "in_cart", "running_low"):
                 updates[k] = 1 if v else 0
             elif isinstance(v, str):
                 updates[k] = v.strip()
@@ -743,12 +800,17 @@ async def adjust_item(
             raise HTTPException(status_code=404, detail="Item not found")
         new_qty = max(0, int(row["quantity"]) + body.delta)
         manual = int(row["manual_list"])
-        # If restocking above min, clear manual pin
-        if body.delta > 0 and new_qty >= int(row["min_quantity"]):
-            manual = 0
+        r_low = int(row["running_low"]) if "running_low" in row.keys() else 0
+        if body.delta > 0:
+            r_low = 0
+            if new_qty >= int(row["min_quantity"]):
+                manual = 0
+        if new_qty == 0:
+            r_low = 0
+        next_need = 0 if body.delta > 0 else (int(row["need_qty"]) if "need_qty" in row.keys() else 0)
         conn.execute(
-            "UPDATE items SET quantity = ?, manual_list = ?, updated_by = ?, updated_at = ? WHERE id = ?",
-            (new_qty, manual, user["username"], now_iso(), item_id),
+            "UPDATE items SET quantity = ?, manual_list = ?, running_low = ?, need_qty = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+            (new_qty, manual, r_low, next_need, user["username"], now_iso(), item_id),
         )
         updated = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
         verb = "Restocked" if body.delta > 0 else "Used"
@@ -767,11 +829,31 @@ async def mark_out(item_id: int, user: dict[str, Any] = Depends(current_user)) -
         # Ensure min_quantity is at least 1 or manual_list=1 so marking out always adds to shopping list
         min_q = max(1, int(row["min_quantity"]))
         conn.execute(
-            "UPDATE items SET quantity = 0, min_quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+            "UPDATE items SET quantity = 0, min_quantity = ?, running_low = 0, updated_by = ?, updated_at = ? WHERE id = ?",
             (min_q, user["username"], now_iso(), item_id),
         )
         updated = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
         log_activity(conn, user["username"], "mark_out", f"Marked {row['name']} as out")
+    item = serialize_item(updated)
+    await broadcast("items_updated", {"id": item["id"]})
+    return {"item": item}
+
+
+@app.post("/api/items/{item_id}/toggle-low")
+async def toggle_low(item_id: int, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Item not found")
+        cur_low = bool(row["running_low"]) if "running_low" in row.keys() else False
+        next_low = 0 if cur_low else 1
+        conn.execute(
+            "UPDATE items SET running_low = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+            (next_low, user["username"], now_iso(), item_id),
+        )
+        updated = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+        verb = "Marked running low" if next_low else "Cleared running low"
+        log_activity(conn, user["username"], "toggle_low", f"{verb}: {row['name']}")
     item = serialize_item(updated)
     await broadcast("items_updated", {"id": item["id"]})
     return {"item": item}
@@ -846,7 +928,7 @@ async def shopping_checkout(user: dict[str, Any] = Depends(current_user)) -> dic
             conn.execute(
                 """
                 UPDATE items
-                SET quantity = ?, manual_list = 0, in_cart = 0, cart_qty = 0, updated_by = ?, updated_at = ?
+                SET quantity = ?, manual_list = 0, running_low = 0, need_qty = 0, in_cart = 0, cart_qty = 0, updated_by = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (new_qty, user["username"], ts, r["id"]),
@@ -937,6 +1019,15 @@ async def receipt_parse(
     return result
 
 
+@app.post("/api/receipt/clean-lines")
+async def receipt_clean_lines(
+    body: ReceiptCleanLinesRequest, user: dict[str, Any] = Depends(current_user)
+) -> dict[str, Any]:
+    with get_db() as conn:
+        catalog = [serialize_item(r) for r in conn.execute("SELECT * FROM items").fetchall()]
+    return await asyncio.to_thread(clean_receipt_lines, body.lines, catalog)
+
+
 @app.post("/api/receipt/commit")
 async def receipt_commit(
     body: ReceiptCommitRequest, user: dict[str, Any] = Depends(current_user)
@@ -948,55 +1039,76 @@ async def receipt_commit(
 
     with get_db() as conn:
         for entry in body.entries:
+            bc = entry.barcode.strip() or None
+            row = None
             if entry.matched_item_id:
+                row = conn.execute("SELECT * FROM items WHERE id = ?", (entry.matched_item_id,)).fetchone()
+            if not row and bc:
+                row = conn.execute("SELECT * FROM items WHERE barcode = ?", (bc,)).fetchone()
+            if not row:
                 row = conn.execute(
-                    "SELECT * FROM items WHERE id = ?", (entry.matched_item_id,)
+                    "SELECT * FROM items WHERE LOWER(name) = LOWER(?)", (entry.name.strip(),)
                 ).fetchone()
-                if row:
-                    new_qty = int(row["quantity"]) + entry.quantity
+
+            if row:
+                new_qty = int(row["quantity"]) + entry.quantity
+                # Save receipt barcode onto item if it didn't already have one
+                next_bc = row["barcode"] or bc
+                try:
                     conn.execute(
                         """
                         UPDATE items
-                        SET quantity = ?, manual_list = 0, in_cart = 0, cart_qty = 0, updated_by = ?, updated_at = ?
+                        SET quantity = ?, barcode = ?, manual_list = 0, running_low = 0, in_cart = 0, cart_qty = 0, updated_by = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_qty, next_bc, user["username"], ts, row["id"]),
+                    )
+                except sqlite3.IntegrityError:
+                    conn.execute(
+                        """
+                        UPDATE items
+                        SET quantity = ?, manual_list = 0, running_low = 0, need_qty = 0, in_cart = 0, cart_qty = 0, updated_by = ?, updated_at = ?
                         WHERE id = ?
                         """,
                         (new_qty, user["username"], ts, row["id"]),
                     )
-                    applied.append(f"{row['name']} (+{entry.quantity})")
-                    continue
-
-            # No matched_item_id: match by exact name or create new item
-            existing = conn.execute(
-                "SELECT * FROM items WHERE LOWER(name) = LOWER(?)", (entry.name.strip(),)
-            ).fetchone()
-            if existing:
-                new_qty = int(existing["quantity"]) + entry.quantity
-                conn.execute(
-                    """
-                    UPDATE items
-                    SET quantity = ?, manual_list = 0, in_cart = 0, cart_qty = 0, updated_by = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (new_qty, user["username"], ts, existing["id"]),
-                )
-                applied.append(f"{existing['name']} (+{entry.quantity})")
+                applied.append(f"{row['name']} (+{entry.quantity})")
             else:
-                conn.execute(
-                    """
-                    INSERT INTO items
-                    (name, category, location, quantity, min_quantity, unit, barcode, manual_list, in_cart, cart_qty, notes, updated_by, updated_at, created_at)
-                    VALUES (?, ?, ?, ?, 1, '', NULL, 0, 0, 0, '', ?, ?, ?)
-                    """,
-                    (
-                        entry.name.strip(),
-                        entry.category.strip() or "Groceries",
-                        entry.location.strip() or "Pantry",
-                        entry.quantity,
-                        user["username"],
-                        ts,
-                        ts,
-                    ),
-                )
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO items
+                        (name, category, location, quantity, min_quantity, unit, barcode, manual_list, in_cart, cart_qty, notes, updated_by, updated_at, created_at)
+                        VALUES (?, ?, ?, ?, 1, '', ?, 0, 0, 0, '', ?, ?, ?)
+                        """,
+                        (
+                            entry.name.strip(),
+                            entry.category.strip() or "Groceries",
+                            entry.location.strip() or "Pantry",
+                            entry.quantity,
+                            bc,
+                            user["username"],
+                            ts,
+                            ts,
+                        ),
+                    )
+                except sqlite3.IntegrityError:
+                    conn.execute(
+                        """
+                        INSERT INTO items
+                        (name, category, location, quantity, min_quantity, unit, barcode, manual_list, in_cart, cart_qty, notes, updated_by, updated_at, created_at)
+                        VALUES (?, ?, ?, ?, 1, '', NULL, 0, 0, 0, '', ?, ?, ?)
+                        """,
+                        (
+                            entry.name.strip(),
+                            entry.category.strip() or "Groceries",
+                            entry.location.strip() or "Pantry",
+                            entry.quantity,
+                            user["username"],
+                            ts,
+                            ts,
+                        ),
+                    )
                 applied.append(f"{entry.name.strip()} (+{entry.quantity}, new)")
 
         log_activity(
