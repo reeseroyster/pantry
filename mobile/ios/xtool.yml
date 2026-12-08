@@ -1,0 +1,4 @@
+version: 1
+bundleID: app.pantry.mobile
+product: Pantry
+infoPath: Info.plist

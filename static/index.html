@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0d1117" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Pantry" />
+  <title>Pantry</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="apple-touch-icon" href="/static/icon-192.png" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- AUTH VIEW -->
+  <div id="auth-view" class="auth-wrap hidden">
+    <div class="auth-card">
+      <div class="auth-logo">
+        <img src="/static/icon.svg" alt="" />
+        <h1 id="auth-title">Pantry</h1>
+      </div>
+      <p id="auth-sub" class="auth-sub">Household inventory &amp; shopping list</p>
+      <div id="auth-error" class="error-msg hidden"></div>
+
+      <!-- Native mobile: Connect to Server or Local On-Device Mode -->
+      <div id="connect-form" class="hidden">
+        <div class="form-group">
+          <label for="server-url">Server URL</label>
+          <input id="server-url" type="url" placeholder="https://your-server.example.com" />
+        </div>
+        <button type="button" id="connect-server-btn" class="primary" style="width:100%">Connect to Server</button>
+        <div style="text-align:center;margin:14px 0;color:var(--muted);font-size:13px">or</div>
+        <button type="button" id="use-local-btn" style="width:100%">Use On This Phone Only (Offline)</button>
+      </div>
+
+      <!-- First-run setup -->
+      <form id="setup-form" class="hidden">
+        <div class="form-group">
+          <label for="setup-hh">Household Name</label>
+          <input id="setup-hh" type="text" placeholder="My Household" required />
+        </div>
+        <div class="form-group">
+          <label for="setup-user">Username</label>
+          <input id="setup-user" type="text" placeholder="alex" autocomplete="username" required />
+        </div>
+        <div class="form-group">
+          <label for="setup-pass">Password</label>
+          <input id="setup-pass" type="password" placeholder="At least 4 characters" autocomplete="new-password" minlength="4" required />
+        </div>
+        <button type="submit" class="primary" style="width:100%">Create Household</button>
+      </form>
+
+      <!-- Sign in -->
+      <form id="login-form" class="hidden">
+        <div class="form-group">
+          <label for="login-user">Username</label>
+          <input id="login-user" type="text" autocomplete="username" required />
+        </div>
+        <div class="form-group">
+          <label for="login-pass">Password</label>
+          <input id="login-pass" type="password" autocomplete="current-password" required />
+        </div>
+        <button type="submit" class="primary" style="width:100%">Sign In</button>
+        <div style="text-align:center;margin-top:14px;display:flex;flex-direction:column;gap:6px">
+          <button type="button" class="ghost small" id="show-join-btn">Have a family invite code?</button>
+          <button type="button" class="ghost small hidden" id="change-server-btn">Change server or use offline</button>
+        </div>
+      </form>
+
+      <!-- Family invite join -->
+      <form id="join-form" class="hidden">
+        <div class="form-group">
+          <label for="join-code">Invite Code</label>
+          <input id="join-code" type="text" placeholder="JOIN-XXXXXX" required />
+        </div>
+        <div class="form-group">
+          <label for="join-user">Username</label>
+          <input id="join-user" type="text" autocomplete="username" required />
+        </div>
+        <div class="form-group">
+          <label for="join-pass">Password</label>
+          <input id="join-pass" type="password" placeholder="At least 4 characters" autocomplete="new-password" minlength="4" required />
+        </div>
+        <button type="submit" class="primary" style="width:100%">Join Household</button>
+        <div style="text-align:center;margin-top:12px">
+          <button type="button" class="ghost small" id="back-login-btn">Back to Sign In</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MAIN APP -->
+  <div id="app-view" class="hidden">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <img src="/static/icon.svg" alt="" />
+          <div>
+            <span id="hh-name">Pantry</span>
+            <span class="brand-sub"><span id="live-dot" class="live-dot"></span><span id="user-label"></span></span>
+          </div>
+        </div>
+        <nav class="desktop-nav">
+          <button class="nav-btn active" data-tab="inventory">Inventory</button>
+          <button class="nav-btn" data-tab="shopping">Shopping <span id="desk-shop-badge" class="badge empty">0</span></button>
+          <button class="nav-btn" data-tab="scan">Scan</button>
+          <button class="nav-btn" data-tab="family">Family</button>
+        </nav>
+      </div>
+    </header>
+
+    <main class="main">
+      <!-- INVENTORY TAB -->
+      <section id="tab-inventory">
+        <div class="toolbar">
+          <input id="inv-search" type="search" placeholder="Search groceries, toiletries, barcodes..." />
+          <button id="add-item-btn" class="primary">+ Add Item</button>
+        </div>
+        <div id="inv-chips" class="chips"></div>
+        <div id="inv-list" class="item-list"></div>
+      </section>
+
+      <!-- SHOPPING TAB -->
+      <section id="tab-shopping" class="hidden">
+        <form id="quick-add-form" class="toolbar">
+          <input id="quick-add-input" type="text" placeholder="Quick add to shopping list (e.g. Paper Towels)..." />
+          <button type="submit" class="primary">+ Add</button>
+          <button type="button" id="shop-scan-btn">Scan</button>
+        </form>
+        <div id="checkout-bar" class="checkout-bar hidden">
+          <div>
+            <strong id="checkout-count">0 items in cart</strong>
+            <div style="font-size:12.5px;color:var(--muted)">Adds them back into inventory &amp; clears the list</div>
+          </div>
+          <button id="checkout-btn" class="primary">Finish Trip &amp; Restock</button>
+        </div>
+        <div id="shop-to-buy-head" class="section-head hidden"><span>To Buy</span><span id="shop-to-buy-count"></span></div>
+        <div id="shop-to-buy" class="item-list"></div>
+        <div id="shop-cart-head" class="section-head hidden"><span>In Cart</span><span id="shop-cart-count"></span></div>
+        <div id="shop-cart" class="item-list"></div>
+        <div id="shop-empty" class="empty-state hidden">
+          Shopping list is empty. Everything is stocked!
+        </div>
+      </section>
+
+      <!-- SCAN TAB -->
+      <section id="tab-scan" class="hidden">
+        <div class="seg">
+          <button id="sub-barcode-btn" class="active">Barcode Scanner</button>
+          <button id="sub-receipt-btn">Receipt Batch Scan</button>
+        </div>
+
+        <!-- Barcode sub-panel -->
+        <div id="scan-barcode-panel" class="panel">
+          <h2>Scan Barcode</h2>
+          <p class="sub">Point your phone camera at any UPC/EAN barcode. Unknown items can be saved in one tap.</p>
+          <div class="seg">
+            <button class="mode-btn active" data-mode="cart">Add to Cart</button>
+            <button class="mode-btn" data-mode="restock">Restock (+1)</button>
+            <button class="mode-btn" data-mode="consume">Mark Used (-1)</button>
+          </div>
+          <div id="barcode-reader" class="hidden"></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+            <button id="start-cam-btn" class="primary">Start Camera</button>
+            <button id="stop-cam-btn" class="hidden">Stop Camera</button>
+          </div>
+          <form id="manual-barcode-form" class="toolbar" style="margin-bottom:0">
+            <input id="manual-barcode-input" type="text" inputmode="numeric" placeholder="Or type / paste barcode number..." />
+            <button type="submit">Lookup</button>
+          </form>
+          <div id="scan-result" style="margin-top:12px"></div>
+        </div>
+
+        <!-- Receipt sub-panel -->
+        <div id="scan-receipt-panel" class="panel hidden">
+          <h2>Receipt Batch Scan</h2>
+          <p class="sub">Snap or upload a receipt photo to extract items and match them against your inventory.</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input id="receipt-file" type="file" accept="image/*" capture="environment" style="max-width:300px" />
+            <button id="receipt-scan-btn" class="primary">Read Receipt</button>
+          </div>
+          <div id="receipt-status" style="margin-top:10px;font-size:13.5px;color:var(--muted)"></div>
+          <div id="receipt-review" class="hidden" style="margin-top:14px">
+            <div class="section-head" style="margin-top:0">
+              <span>Parsed Items (review before restocking)</span>
+              <button type="button" id="receipt-add-row" class="small">+ Add Row</button>
+            </div>
+            <div id="receipt-rows"></div>
+            <div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end">
+              <button type="button" id="receipt-cancel-btn">Cancel</button>
+              <button type="button" id="receipt-commit-btn" class="primary">Add Checked to Inventory</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- FAMILY TAB -->
+      <section id="tab-family" class="hidden">
+        <div class="panel">
+          <h2>Household Members</h2>
+          <p class="sub">Everyone here shares the same live inventory and shopping list.</p>
+          <div id="members-list" class="item-list"></div>
+        </div>
+
+        <div id="admin-panel" class="panel hidden">
+          <h2>Invite Family Member</h2>
+          <p class="sub">Generate a 7-day invite code they can use on their phone, or create their login right here.</p>
+          <button id="gen-invite-btn" class="primary">Generate Invite Link</button>
+          <div id="invites-list"></div>
+
+          <hr style="border:none;border-top:1px solid var(--border);margin:18px 0" />
+          <h3 style="margin:0 0 10px;font-size:15px">Add Member Directly</h3>
+          <form id="add-member-form">
+            <div class="form-row">
+              <div class="form-group">
+                <label>Username</label>
+                <input id="mem-user" type="text" placeholder="sarah" required />
+              </div>
+              <div class="form-group">
+                <label>Password</label>
+                <input id="mem-pass" type="password" minlength="4" required />
+              </div>
+            </div>
+            <button type="submit">Add Member</button>
+          </form>
+        </div>
+
+        <div id="connection-panel" class="panel hidden">
+          <h2>Connection</h2>
+          <p id="connection-desc" class="sub"></p>
+          <button type="button" id="switch-mode-btn">Switch Server / Mode</button>
+        </div>
+
+        <div class="panel">
+          <h2>Recent Activity</h2>
+          <div id="activity-list" style="font-size:13.5px;color:var(--muted)"></div>
+        </div>
+
+        <div style="text-align:right">
+          <button id="logout-btn" class="danger">Sign Out</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- MOBILE BOTTOM NAV -->
+    <nav class="mobile-nav">
+      <button class="active" data-tab="inventory"><span class="m-icon">📦</span>Inventory</button>
+      <button data-tab="shopping"><span class="m-icon">🛒</span>Shopping<span id="mob-shop-badge" class="badge empty">0</span></button>
+      <button data-tab="scan"><span class="m-icon">📷</span>Scan</button>
+      <button data-tab="family"><span class="m-icon">👥</span>Family</button>
+    </nav>
+  </div>
+
+  <!-- ADD / EDIT ITEM MODAL -->
+  <div id="item-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="modal-title">Add Item</h3>
+        <button type="button" class="ghost small" id="modal-close">✕</button>
+      </div>
+      <form id="item-form">
+        <input type="hidden" id="f-id" />
+        <div class="form-group">
+          <label for="f-name">Item Name</label>
+          <input id="f-name" type="text" placeholder="Whole Milk, Toothpaste, Paper Towels..." required />
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="f-cat">Category</label>
+            <select id="f-cat"></select>
+          </div>
+          <div class="form-group">
+            <label for="f-loc">Location</label>
+            <select id="f-loc"></select>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="f-qty">Current Qty</label>
+            <input id="f-qty" type="number" min="0" value="1" required />
+          </div>
+          <div class="form-group">
+            <label for="f-min">Auto-list when below</label>
+            <input id="f-min" type="number" min="0" value="1" required />
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="f-unit">Unit (optional)</label>
+            <input id="f-unit" type="text" placeholder="gal, pack, bottle" />
+          </div>
+          <div class="form-group">
+            <label for="f-barcode">Barcode (optional)</label>
+            <input id="f-barcode" type="text" inputmode="numeric" placeholder="012345678905" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="f-notes">Notes (optional)</label>
+          <input id="f-notes" type="text" placeholder="Brand, size, store aisle..." />
+        </div>
+        <div class="modal-foot">
+          <button type="button" id="f-delete" class="danger hidden">Delete</button>
+          <div style="display:flex;gap:8px;margin-left:auto">
+            <button type="button" id="f-cancel">Cancel</button>
+            <button type="submit" class="primary">Save</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/vendor/html5-qrcode.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

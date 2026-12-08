@@ -1,0 +1,51 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'app.pantry.mobile'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "app.pantry.mobile"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "1.0.0"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    sourceSets {
+        main {
+            assets.srcDirs += "$buildDir/generated/pantryAssets"
+        }
+    }
+}
+
+tasks.register('syncWebAssets', Sync) {
+    from("${projectDir}/../../../static") {
+        into("www/static")
+    }
+    from("${projectDir}/../../../static/index.html") {
+        into("www")
+    }
+    into("$buildDir/generated/pantryAssets")
+}
+
+preBuild.dependsOn(syncWebAssets)
+
+dependencies {
+    implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22')
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.webkit:webkit:1.12.1'
+}
