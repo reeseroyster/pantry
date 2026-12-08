@@ -366,6 +366,7 @@
   // ---------- Offline Cache, Status Dot & Sync Queue ----------
   let connStatus = "online"; // "online" | "off" | "syncing"
   let reconnectTimer = null;
+  let heartbeatTimer = null;
   let flushingQueue = false;
 
   function activeStorageKey() {
@@ -388,6 +389,32 @@
     try { localStorage.setItem(`pantry_queue_${activeStorageKey()}`, JSON.stringify(q || [])); }
     catch {}
   }
+  function loadBaseSnapshots() {
+    try { return JSON.parse(localStorage.getItem(`pantry_base_${activeStorageKey()}`) || "{}"); }
+    catch { return {}; }
+  }
+  function saveBaseSnapshots(map) {
+    try { localStorage.setItem(`pantry_base_${activeStorageKey()}`, JSON.stringify(map || {})); }
+    catch {}
+  }
+
+  function itemStateEquals(a, b) {
+    if (!a || !b) return false;
+    return (
+      a.name === b.name &&
+      a.category === b.category &&
+      a.quantity === b.quantity &&
+      a.min_quantity === b.min_quantity &&
+      a.unit === b.unit &&
+      (a.barcode || "") === (b.barcode || "") &&
+      Boolean(a.manual_list) === Boolean(b.manual_list) &&
+      Boolean(a.running_low) === Boolean(b.running_low) &&
+      (a.need_qty || 0) === (b.need_qty || 0) &&
+      Boolean(a.in_cart) === Boolean(b.in_cart) &&
+      (a.cart_qty || 0) === (b.cart_qty || 0) &&
+      (a.notes || "") === (b.notes || "")
+    );
+  }
 
   function setConnStatus(status) {
     connStatus = status;
@@ -408,8 +435,31 @@
       if ($("#user-label")) $("#user-label").textContent = base + suffix;
       if ($("#side-user-label")) $("#side-user-label").textContent = base + suffix;
     }
-    if (status === "off") startReconnectLoop();
-    else if (status === "online") stopReconnectLoop();
+    if (status === "off") { stopHeartbeat(); startReconnectLoop(); }
+    else if (status === "online") { stopReconnectLoop(); startHeartbeat(); }
+  }
+
+  function startHeartbeat() {
+    if (heartbeatTimer || state.mode === "local") return;
+    heartbeatTimer = setInterval(async () => {
+      if (state.mode === "local" || connStatus !== "online") { stopHeartbeat(); return; }
+      try {
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 1500);
+        const r = await fetch(`${state.serverUrl || ""}/api/health`, { signal: ctrl.signal });
+        clearTimeout(tid);
+        if (!r.ok) setConnStatus("off");
+      } catch {
+        setConnStatus("off");
+      }
+    }, 3000);
+  }
+
+  function stopHeartbeat() {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
   }
 
   function startReconnectLoop() {
@@ -418,7 +468,7 @@
       if (state.mode === "local") { stopReconnectLoop(); return; }
       try {
         const ctrl = new AbortController();
-        const tid = setTimeout(() => ctrl.abort(), 3000);
+        const tid = setTimeout(() => ctrl.abort(), 1500);
         const r = await fetch(`${state.serverUrl || ""}/api/health`, { signal: ctrl.signal });
         clearTimeout(tid);
         if (r.ok) {
@@ -427,7 +477,7 @@
           connectSSE();
         }
       } catch {}
-    }, 5000);
+    }, 3000);
   }
 
   function stopReconnectLoop() {
@@ -452,12 +502,73 @@
     return { ...it, quantity: qty, min_quantity: minQ, manual_list: manual, running_low: rLow, need_qty: customNeed, on_list: onList, is_out: isOut, low_stock: isRunningLow, needed };
   }
 
-  function applyOfflineMutation(path, opts) {
+  function applyLocalOptimistic(path, opts, enqueue) {
     const method = (opts.method || "GET").toUpperCase();
     const body = opts.body && !(opts.body instanceof FormData) ? opts.body : {};
-    const queue = loadOfflineQueue();
+    let queue = enqueue ? loadOfflineQueue() : null;
+    const baseSnaps = enqueue ? loadBaseSnapshots() : null;
     let items = state.items.slice();
-    let result = { ok: true, offline: true };
+    let result = { ok: true, offline: enqueue };
+
+    const compactItemOp = (id, updatedItem, summary) => {
+      if (!enqueue) return;
+      // Remove any previous queued op for this same item
+      queue = queue.filter((op) => op.itemId !== id);
+      const base = baseSnaps[String(id)];
+      // If item returned to its original synced state, cancel it out completely!
+      if (base && updatedItem && itemStateEquals(base, updatedItem)) {
+        delete baseSnaps[String(id)];
+        return;
+      }
+      if (id < 0 && !updatedItem) {
+        // Deleted an offline-created item -> remove its POST create op completely!
+        queue = queue.filter((op) => op.tempId !== id);
+        return;
+      }
+      if (id < 0 && updatedItem) {
+        // Update the offline-created item's POST payload in place
+        const postOp = queue.find((op) => op.tempId === id);
+        if (postOp) {
+          postOp.body = {
+            name: updatedItem.name, category: updatedItem.category, location: updatedItem.location,
+            quantity: updatedItem.quantity, min_quantity: updatedItem.min_quantity, unit: updatedItem.unit,
+            barcode: updatedItem.barcode, manual_list: updatedItem.manual_list, notes: updatedItem.notes,
+          };
+        }
+        return;
+      }
+      const meta = {
+        itemId: id,
+        itemName: (updatedItem || base || {}).name || "Item",
+        baseUpdatedAt: (base || {}).updated_at || "",
+        byUser: state.user?.username || "you",
+        summary,
+      };
+      if (!updatedItem) {
+        queue.push({ path: `/api/items/${id}`, method: "DELETE", body: {}, ...meta });
+      } else {
+        // Store a single clean PATCH with the net final state of the item
+        queue.push({
+          path: `/api/items/${id}`,
+          method: "PATCH",
+          body: {
+            name: updatedItem.name,
+            category: updatedItem.category,
+            quantity: updatedItem.quantity,
+            min_quantity: updatedItem.min_quantity,
+            unit: updatedItem.unit,
+            barcode: updatedItem.barcode || "",
+            manual_list: Boolean(updatedItem.manual_list),
+            running_low: Boolean(updatedItem.running_low),
+            need_qty: updatedItem.need_qty || 0,
+            in_cart: Boolean(updatedItem.in_cart),
+            cart_qty: updatedItem.cart_qty || 0,
+            notes: updatedItem.notes || "",
+          },
+          ...meta,
+        });
+      }
+    };
 
     if (path === "/api/items" && method === "POST") {
       const tempId = -Date.now();
@@ -482,14 +593,17 @@
         created_at: new Date().toISOString(),
       });
       items.push(created);
-      queue.push({ path, method, body, tempId });
-      result = { item: created, offline: true };
+      if (enqueue) queue.push({ path, method, body, tempId });
+      result = { item: created, offline: enqueue };
     } else if (path === "/api/items/reorder" && method === "POST") {
       const ids = body.ids || [];
       const orderMap = new Map(ids.map((id, i) => [id, i]));
       items = items.map((it) => orderMap.has(it.id) ? { ...it, sort_order: orderMap.get(it.id) } : it);
       items.sort((a, b) => (a.sort_order - b.sort_order) || a.name.localeCompare(b.name));
-      queue.push({ path, method, body });
+      if (enqueue) {
+        queue = queue.filter((op) => op.path !== "/api/items/reorder");
+        queue.push({ path, method, body });
+      }
     } else if (path === "/api/shopping/checkout" && method === "POST") {
       let restocked = 0;
       items = items.map((it) => {
@@ -497,8 +611,8 @@
         restocked++;
         return recomputeItemFields({ ...it, quantity: it.quantity + Math.max(1, it.cart_qty || 1), manual_list: false, running_low: false, need_qty: 0, in_cart: false, cart_qty: 0 });
       });
-      queue.push({ path, method, body });
-      result = { restocked_count: restocked, offline: true };
+      if (enqueue) queue.push({ path, method, body });
+      result = { restocked_count: restocked, offline: enqueue };
     } else if (path === "/api/receipt/commit" && method === "POST") {
       const entries = body.entries || [];
       entries.forEach((e) => {
@@ -510,8 +624,8 @@
           items.push(recomputeItemFields({ id: -Date.now() - Math.floor(Math.random() * 1000), name: (e.name || "Item").trim(), category: "Groceries", location: "Pantry", quantity: qty, min_quantity: 1, unit: "", barcode: e.barcode || "", manual_list: false, running_low: false, need_qty: 0, in_cart: false, cart_qty: 0, notes: "", sort_order: items.length }));
         }
       });
-      queue.push({ path, method, body });
-      result = { applied_count: entries.length, offline: true };
+      if (enqueue) queue.push({ path, method, body });
+      result = { applied_count: entries.length, offline: enqueue };
     } else {
       const m = path.match(/^\/api\/items\/(-?\d+)(?:\/([a-z-]+))?$/);
       if (m) {
@@ -519,17 +633,14 @@
         const sub = m[2] || "";
         const idx = items.findIndex((x) => x.id === id);
         if (idx >= 0) {
+          if (enqueue && id > 0 && !baseSnaps[String(id)]) {
+            baseSnaps[String(id)] = { ...items[idx] };
+          }
           let it = { ...items[idx] };
-          const meta = {
-            itemId: id,
-            itemName: it.name,
-            baseUpdatedAt: it.updated_at || "",
-            byUser: state.user?.username || "you",
-          };
           if (method === "DELETE" && !sub) {
             items.splice(idx, 1);
-            queue.push({ path, method, body, ...meta, summary: "Deleted item" });
-            result = { deleted: true, offline: true };
+            compactItemOp(id, null, "Deleted item");
+            result = { deleted: true, offline: enqueue };
           } else if (method === "POST" && sub === "adjust") {
             const delta = Number(body.delta || 0);
             const nq = Math.max(0, it.quantity + delta);
@@ -537,20 +648,20 @@
             if (delta > 0) { it.running_low = false; it.need_qty = 0; if (nq >= it.min_quantity) it.manual_list = false; }
             if (nq === 0) it.running_low = false;
             items[idx] = recomputeItemFields(it);
-            queue.push({ path, method, body, ...meta, summary: `Changed quantity (${delta > 0 ? "+" : ""}${delta} → ${nq})` });
-            result = { item: items[idx], offline: true };
+            compactItemOp(id, items[idx], `Set quantity to ${nq}`);
+            result = { item: items[idx], offline: enqueue };
           } else if (method === "POST" && sub === "mark-out") {
             it.quantity = 0;
             it.min_quantity = Math.max(1, it.min_quantity);
             it.running_low = false;
             items[idx] = recomputeItemFields(it);
-            queue.push({ path, method, body, ...meta, summary: "Marked Out of Stock (0)" });
-            result = { item: items[idx], offline: true };
+            compactItemOp(id, items[idx], "Marked Out of Stock (0)");
+            result = { item: items[idx], offline: enqueue };
           } else if (method === "POST" && sub === "toggle-low") {
             it.running_low = !it.running_low;
             items[idx] = recomputeItemFields(it);
-            queue.push({ path, method, body, ...meta, summary: it.running_low ? "Marked Running Low" : "Cleared Running Low" });
-            result = { item: items[idx], offline: true };
+            compactItemOp(id, items[idx], it.running_low ? "Marked Running Low" : "Cleared Running Low");
+            result = { item: items[idx], offline: enqueue };
           } else if (method === "PATCH" && !sub) {
             Object.assign(it, body);
             if ("in_cart" in body && !("cart_qty" in body)) {
@@ -558,8 +669,8 @@
             }
             items[idx] = recomputeItemFields(it);
             const sum = "quantity" in body ? `Set quantity to ${body.quantity}` : "in_cart" in body ? (body.in_cart ? "Added to cart" : "Removed from cart") : "Updated item details";
-            queue.push({ path, method, body, ...meta, summary: sum });
-            result = { item: items[idx], offline: true };
+            compactItemOp(id, items[idx], sum);
+            result = { item: items[idx], offline: enqueue };
           }
         }
       }
@@ -567,10 +678,17 @@
 
     state.items = items;
     saveCachedItems(items);
-    saveOfflineQueue(queue);
-    setConnStatus("off");
+    if (enqueue) {
+      saveOfflineQueue(queue);
+      saveBaseSnapshots(baseSnaps);
+      setConnStatus("off");
+    }
     renderAll();
     return result;
+  }
+
+  function applyOfflineMutation(path, opts) {
+    return applyLocalOptimistic(path, opts, true);
   }
 
   function promptSyncConflict(op, serverItem) {
@@ -689,6 +807,7 @@
       }
       saveOfflineQueue(remaining);
       if (remaining.length === 0) {
+        saveBaseSnapshots({});
         setConnStatus("online");
         await refreshItems();
         if (synced > 0) toast(`Synced ${synced} offline ${synced === 1 ? "change" : "changes"}`);
@@ -725,9 +844,71 @@
       headers["Authorization"] = `Bearer ${state.token}`;
     }
     const url = (state.serverUrl || "") + path;
+    // True 0ms optimistic UI for item/shopping mutations: update UI immediately while network runs
+    if (isOfflineSafeMut && path !== "/api/items" && path !== "/api/receipt/commit") {
+      const mId = path.match(/^\/api\/items\/(-?\d+)/);
+      const touchedId = mId ? Number(mId[1]) : null;
+      const preSnap = touchedId ? state.items.find((x) => x.id === touchedId) : null;
+      const preSnapCopy = preSnap ? { ...preSnap } : null;
+      const optRes = applyLocalOptimistic(path, opts, false);
+      const ctrl = new AbortController();
+      const tid = setTimeout(() => ctrl.abort(), 1200);
+      fetch(url, {
+        credentials: state.serverUrl ? "omit" : "same-origin",
+        headers,
+        signal: ctrl.signal,
+        ...opts,
+        body: opts.body && !(opts.body instanceof FormData) ? JSON.stringify(opts.body) : opts.body,
+      })
+        .then((r) => { clearTimeout(tid); if (!r.ok) throw new Error(`HTTP ${r.status}`); })
+        .catch(() => {
+          clearTimeout(tid);
+          // Network failed: record original preSnapCopy as baseline if not yet stored, then compact current item state
+          if (touchedId && touchedId > 0 && preSnapCopy) {
+            const snaps = loadBaseSnapshots();
+            if (!snaps[String(touchedId)]) {
+              snaps[String(touchedId)] = preSnapCopy;
+              saveBaseSnapshots(snaps);
+            }
+            const curItem = state.items.find((x) => x.id === touchedId) || null;
+            let q = loadOfflineQueue().filter((op) => op.itemId !== touchedId);
+            const base = loadBaseSnapshots()[String(touchedId)];
+            if (base && curItem && itemStateEquals(base, curItem)) {
+              const s2 = loadBaseSnapshots();
+              delete s2[String(touchedId)];
+              saveBaseSnapshots(s2);
+            } else if (!curItem) {
+              q.push({ path: `/api/items/${touchedId}`, method: "DELETE", body: {}, itemId: touchedId, itemName: (base || {}).name || "Item", baseUpdatedAt: (base || {}).updated_at || "", byUser: state.user?.username || "you", summary: "Deleted item" });
+            } else {
+              q.push({
+                path: `/api/items/${touchedId}`,
+                method: "PATCH",
+                body: {
+                  name: curItem.name, category: curItem.category, quantity: curItem.quantity,
+                  min_quantity: curItem.min_quantity, unit: curItem.unit, barcode: curItem.barcode || "",
+                  manual_list: Boolean(curItem.manual_list), running_low: Boolean(curItem.running_low),
+                  need_qty: curItem.need_qty || 0, in_cart: Boolean(curItem.in_cart),
+                  cart_qty: curItem.cart_qty || 0, notes: curItem.notes || "",
+                },
+                itemId: touchedId, itemName: curItem.name, baseUpdatedAt: (base || {}).updated_at || "",
+                byUser: state.user?.username || "you", summary: `Updated (${curItem.quantity} in stock)`,
+              });
+            }
+            saveOfflineQueue(q);
+            setConnStatus("off");
+          } else {
+            const q = loadOfflineQueue();
+            q.push({ path, method, body: opts.body || {} });
+            saveOfflineQueue(q);
+            setConnStatus("off");
+          }
+        });
+      return optRes;
+    }
+
     let res;
     const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), isOfflineSafeMut ? 1500 : 6000);
+    const tid = setTimeout(() => ctrl.abort(), isOfflineSafeMut ? 1200 : 5000);
     try {
       res = await fetch(url, {
         credentials: state.serverUrl ? "omit" : "same-origin",
