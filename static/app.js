@@ -520,9 +520,15 @@
         const idx = items.findIndex((x) => x.id === id);
         if (idx >= 0) {
           let it = { ...items[idx] };
+          const meta = {
+            itemId: id,
+            itemName: it.name,
+            baseUpdatedAt: it.updated_at || "",
+            byUser: state.user?.username || "you",
+          };
           if (method === "DELETE" && !sub) {
             items.splice(idx, 1);
-            queue.push({ path, method, body });
+            queue.push({ path, method, body, ...meta, summary: "Deleted item" });
             result = { deleted: true, offline: true };
           } else if (method === "POST" && sub === "adjust") {
             const delta = Number(body.delta || 0);
@@ -531,19 +537,19 @@
             if (delta > 0) { it.running_low = false; it.need_qty = 0; if (nq >= it.min_quantity) it.manual_list = false; }
             if (nq === 0) it.running_low = false;
             items[idx] = recomputeItemFields(it);
-            queue.push({ path, method, body });
+            queue.push({ path, method, body, ...meta, summary: `Changed quantity (${delta > 0 ? "+" : ""}${delta} → ${nq})` });
             result = { item: items[idx], offline: true };
           } else if (method === "POST" && sub === "mark-out") {
             it.quantity = 0;
             it.min_quantity = Math.max(1, it.min_quantity);
             it.running_low = false;
             items[idx] = recomputeItemFields(it);
-            queue.push({ path, method, body });
+            queue.push({ path, method, body, ...meta, summary: "Marked Out of Stock (0)" });
             result = { item: items[idx], offline: true };
           } else if (method === "POST" && sub === "toggle-low") {
             it.running_low = !it.running_low;
             items[idx] = recomputeItemFields(it);
-            queue.push({ path, method, body });
+            queue.push({ path, method, body, ...meta, summary: it.running_low ? "Marked Running Low" : "Cleared Running Low" });
             result = { item: items[idx], offline: true };
           } else if (method === "PATCH" && !sub) {
             Object.assign(it, body);
@@ -551,7 +557,8 @@
               it.cart_qty = body.in_cart ? Math.max(1, it.needed || 1) : 0;
             }
             items[idx] = recomputeItemFields(it);
-            queue.push({ path, method, body });
+            const sum = "quantity" in body ? `Set quantity to ${body.quantity}` : "in_cart" in body ? (body.in_cart ? "Added to cart" : "Removed from cart") : "Updated item details";
+            queue.push({ path, method, body, ...meta, summary: sum });
             result = { item: items[idx], offline: true };
           }
         }
@@ -564,6 +571,37 @@
     setConnStatus("off");
     renderAll();
     return result;
+  }
+
+  function promptSyncConflict(op, serverItem) {
+    return new Promise((resolve) => {
+      const modal = $("#conflict-modal");
+      if (!modal) { resolve("mine"); return; }
+      const otherUser = serverItem.updated_by || "another member";
+      const myUser = state.user?.username || op.byUser || "you";
+      $("#conflict-title").textContent = `Conflict: ${serverItem.name || op.itemName}`;
+      $("#conflict-sub").textContent = `@${otherUser} also updated this item while you were offline. Which version should we keep?`;
+      const serverState = serverItem.quantity === 0 ? "Out of stock (0)" : serverItem.low_stock ? `Running low (${serverItem.quantity})` : `In stock (${serverItem.quantity})`;
+      $("#conflict-cards").innerHTML = `
+        <div class="invite-box" style="flex-direction:column;align-items:flex-start;gap:4px">
+          <div style="font-size:12px;color:var(--muted)">Server · updated by <strong style="color:var(--text)">@${esc(otherUser)}</strong></div>
+          <div style="font-size:14px;color:var(--text);font-weight:600">${esc(serverState)}</div>
+        </div>
+        <div class="invite-box" style="flex-direction:column;align-items:flex-start;gap:4px;border-color:var(--accent)">
+          <div style="font-size:12px;color:var(--muted)">Your offline edit · <strong style="color:var(--accent)">@${esc(myUser)}</strong></div>
+          <div style="font-size:14px;color:var(--text);font-weight:600">${esc(op.summary || "Offline change")}</div>
+        </div>
+      `;
+      $("#conflict-keep-server").textContent = `Keep @${otherUser}'s`;
+      $("#conflict-keep-mine").textContent = `Keep Mine`;
+      modal.classList.remove("hidden");
+      const done = (choice) => {
+        modal.classList.add("hidden");
+        resolve(choice);
+      };
+      $("#conflict-keep-server").onclick = () => done("server");
+      $("#conflict-keep-mine").onclick = () => done("mine");
+    });
   }
 
   async function flushOfflineQueue() {
@@ -580,6 +618,22 @@
     const remaining = [];
     let synced = 0;
     try {
+      // Fetch latest server items first so we can detect if another user modified an item while offline
+      const serverMap = new Map();
+      try {
+        const headers = {};
+        if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
+        const r = await fetch((state.serverUrl || "") + "/api/items", {
+          credentials: state.serverUrl ? "omit" : "same-origin",
+          headers,
+        });
+        if (r.ok) {
+          const d = await r.json();
+          (d.items || []).forEach((it) => serverMap.set(it.id, it));
+        }
+      } catch {}
+
+      const skippedIds = new Set();
       for (let i = 0; i < queue.length; i++) {
         const op = queue[i];
         let reqPath = op.path;
@@ -592,6 +646,22 @@
         if (reqPath === "/api/items/reorder" && reqBody && Array.isArray(reqBody.ids)) {
           reqBody = { ids: reqBody.ids.map((x) => idMap.get(x) ?? x).filter((x) => x > 0) };
         }
+
+        // Check for conflict with another user
+        if (op.itemId && op.itemId > 0) {
+          if (skippedIds.has(op.itemId)) continue;
+          const srv = serverMap.get(op.itemId);
+          if (srv && op.baseUpdatedAt && srv.updated_at && srv.updated_at !== op.baseUpdatedAt && srv.updated_by && srv.updated_by !== (state.user?.username || "")) {
+            const choice = await promptSyncConflict(op, srv);
+            if (choice === "server") {
+              skippedIds.add(op.itemId);
+              continue;
+            }
+            // User chose "mine": update serverMap baseline so subsequent edits by this user on the same item don't re-prompt
+            srv.updated_at = op.baseUpdatedAt;
+          }
+        }
+
         try {
           const headers = { "Content-Type": "application/json" };
           if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
@@ -1046,6 +1116,42 @@
     return arr;
   }
 
+  const INV_SORT_OPTS = [
+    { id: "manual", label: "Manual" },
+    { id: "name", label: "Name A–Z" },
+    { id: "qty-asc", label: "Qty Low → High" },
+    { id: "qty-desc", label: "Qty High → Low" },
+    { id: "category", label: "Category" },
+  ];
+  const SHOP_SORT_OPTS = [
+    { id: "manual", label: "Manual" },
+    { id: "name", label: "Name A–Z" },
+    { id: "need-desc", label: "Needed High → Low" },
+    { id: "category", label: "Category" },
+  ];
+
+  function renderSortPopover(kind) {
+    const isShop = kind === "shop";
+    const opts = isShop ? SHOP_SORT_OPTS : INV_SORT_OPTS;
+    const cur = isShop ? state.shopSort : state.invSort;
+    const btn = $(isShop ? "#shop-sort-btn" : "#inv-sort-btn");
+    const pop = $(isShop ? "#shop-sort-pop" : "#inv-sort-pop");
+    if (!btn || !pop) return;
+
+    const activeOpt = opts.find((o) => o.id === cur) || opts[0];
+    btn.textContent = cur === "manual" ? "Sort" : `Sort: ${activeOpt.label}`;
+    btn.classList.toggle("active", cur !== "manual");
+
+    pop.innerHTML = `
+      <div>
+        <div class="filter-pop-group-label">Sort By</div>
+        <div class="filter-pop-chips">
+          ${opts.map((o) => `<button type="button" class="chip ${cur === o.id ? "active" : ""}" data-s-kind="${kind}" data-s-val="${o.id}">${esc(o.label)}</button>`).join("")}
+        </div>
+      </div>
+    `;
+  }
+
   function renderFilterPopover(kind) {
     const isShop = kind === "shop";
     const statuses = isShop ? state.shopStatuses : state.invStatuses;
@@ -1057,7 +1163,7 @@
 
     const activeCount = statuses.size + cats.size;
     btn.textContent = activeCount > 0 ? `Filter (${activeCount})` : "Filter";
-    btn.classList.toggle("primary", activeCount > 0);
+    btn.classList.toggle("active", activeCount > 0);
     if (clearBtn) clearBtn.classList.toggle("hidden", activeCount === 0);
 
     const pool = isShop ? state.items.filter((i) => i.on_list && !i.in_cart) : state.items;
@@ -1067,8 +1173,9 @@
       <div>
         <div class="filter-pop-group-label">Status</div>
         <div class="filter-pop-chips">
-          <button type="button" class="chip ${statuses.has("out") ? "active" : ""}" data-f-kind="${kind}" data-f-status="out">Out of Stock</button>
+          ${!isShop ? `<button type="button" class="chip ${statuses.has("in-stock") ? "active" : ""}" data-f-kind="${kind}" data-f-status="in-stock">In Stock</button>` : ""}
           <button type="button" class="chip ${statuses.has("low") ? "active" : ""}" data-f-kind="${kind}" data-f-status="low">Running Low</button>
+          <button type="button" class="chip ${statuses.has("out") ? "active" : ""}" data-f-kind="${kind}" data-f-status="out">Out of Stock</button>
         </div>
       </div>
       ${usedCats.length ? `
@@ -1087,7 +1194,9 @@
 
   function renderChips() {
     renderFilterPopover("inv");
+    renderSortPopover("inv");
     renderFilterPopover("shop");
+    renderSortPopover("shop");
   }
 
   function renderSelectBar() {
@@ -1113,9 +1222,10 @@
     const q = state.search.trim().toLowerCase();
     const filtered = state.items.filter((item) => {
       if (state.invStatuses.size > 0) {
+        const matchIn = state.invStatuses.has("in-stock") && item.quantity > 0;
         const matchOut = state.invStatuses.has("out") && item.quantity === 0;
         const matchLow = state.invStatuses.has("low") && item.quantity > 0 && item.low_stock;
-        if (!matchOut && !matchLow) return false;
+        if (!matchIn && !matchOut && !matchLow) return false;
       }
       if (state.invCats.size > 0 && !state.invCats.has(item.category)) return false;
       if (q) {
@@ -1663,11 +1773,13 @@
   function bindFilterSort(kind) {
     const isShop = kind === "shop";
     const filterBtn = $(isShop ? "#shop-filter-btn" : "#inv-filter-btn");
+    const sortBtn = $(isShop ? "#shop-sort-btn" : "#inv-sort-btn");
     const clearBtn = $(isShop ? "#shop-clear-btn" : "#inv-clear-btn");
-    const sortSel = $(isShop ? "#shop-sort-select" : "#inv-sort-select");
     const pop = $(isShop ? "#shop-filter-pop" : "#inv-filter-pop");
+    const sortPop = $(isShop ? "#shop-sort-pop" : "#inv-sort-pop");
     const refresh = () => {
       renderFilterPopover(kind);
+      renderSortPopover(kind);
       if (isShop) renderShopping(); else renderInventory();
     };
     const clearAll = () => {
@@ -1678,17 +1790,28 @@
 
     if (filterBtn && pop) {
       filterBtn.onclick = () => {
+        if (sortPop) sortPop.classList.add("hidden");
         renderFilterPopover(kind);
         pop.classList.toggle("hidden");
       };
     }
-    if (clearBtn) clearBtn.onclick = clearAll;
-    if (sortSel) {
-      sortSel.onchange = () => {
-        if (isShop) state.shopSort = sortSel.value;
-        else state.invSort = sortSel.value;
-        if (isShop) renderShopping(); else renderInventory();
+    if (sortBtn && sortPop) {
+      sortBtn.onclick = () => {
+        if (pop) pop.classList.add("hidden");
+        renderSortPopover(kind);
+        sortPop.classList.toggle("hidden");
       };
+    }
+    if (clearBtn) clearBtn.onclick = clearAll;
+    if (sortPop) {
+      sortPop.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-s-val]");
+        if (!btn) return;
+        if (isShop) state.shopSort = btn.dataset.sVal;
+        else state.invSort = btn.dataset.sVal;
+        sortPop.classList.add("hidden");
+        refresh();
+      });
     }
     if (pop) {
       pop.addEventListener("click", (e) => {

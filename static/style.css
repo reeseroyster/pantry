@@ -285,14 +285,22 @@ label {
   gap: 8px;
   flex-wrap: wrap;
 }
-.filter-sort-bar .sort-select {
-  width: auto;
-  padding: 6px 10px;
+.fs-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
   font-size: 13px;
-  border-radius: 9px;
+  font-weight: 500;
+  border-radius: 10px;
   background: var(--panel);
   border: 1px solid var(--border);
   color: var(--text);
+}
+.fs-btn.active {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .filter-pop {
   margin-top: 8px;
@@ -303,6 +311,7 @@ label {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
 }
 .filter-pop-group-label {
   font-size: 11px;

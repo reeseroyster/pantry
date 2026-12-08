@@ -162,17 +162,12 @@
         </div>
         <div class="filter-sort-wrap">
           <div class="filter-sort-bar">
-            <button type="button" id="inv-filter-btn" class="small">Filter</button>
+            <button type="button" id="inv-filter-btn" class="fs-btn">Filter</button>
+            <button type="button" id="inv-sort-btn" class="fs-btn">Sort</button>
             <button type="button" id="inv-clear-btn" class="ghost small hidden">Clear</button>
-            <select id="inv-sort-select" class="sort-select" aria-label="Sort inventory">
-              <option value="manual">Sort: Manual</option>
-              <option value="name">Sort: Name A–Z</option>
-              <option value="qty-asc">Sort: Qty Low → High</option>
-              <option value="qty-desc">Sort: Qty High → Low</option>
-              <option value="category">Sort: Category</option>
-            </select>
           </div>
           <div id="inv-filter-pop" class="filter-pop hidden"></div>
+          <div id="inv-sort-pop" class="filter-pop hidden"></div>
         </div>
         <div id="inv-list" class="item-list"></div>
         </div>
@@ -203,16 +198,12 @@
         </div>
         <div class="filter-sort-wrap">
           <div class="filter-sort-bar">
-            <button type="button" id="shop-filter-btn" class="small">Filter</button>
+            <button type="button" id="shop-filter-btn" class="fs-btn">Filter</button>
+            <button type="button" id="shop-sort-btn" class="fs-btn">Sort</button>
             <button type="button" id="shop-clear-btn" class="ghost small hidden">Clear</button>
-            <select id="shop-sort-select" class="sort-select" aria-label="Sort shopping list">
-              <option value="manual">Sort: Manual</option>
-              <option value="name">Sort: Name A–Z</option>
-              <option value="need-desc">Sort: Needed High → Low</option>
-              <option value="category">Sort: Category</option>
-            </select>
           </div>
           <div id="shop-filter-pop" class="filter-pop hidden"></div>
+          <div id="shop-sort-pop" class="filter-pop hidden"></div>
         </div>
         <div id="shop-out-head" class="section-head hidden"><span style="color:var(--red)">Out of Stock</span><span id="shop-out-count"></span></div>
         <div id="shop-out" class="item-list"></div>
@@ -404,6 +395,19 @@
           </div>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- SYNC CONFLICT MODAL -->
+  <div id="conflict-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <h2 id="conflict-title">Sync Conflict</h2>
+      <p id="conflict-sub" class="sub" style="margin-bottom:14px"></p>
+      <div id="conflict-cards" style="display:flex;flex-direction:column;gap:10px;margin-bottom:16px"></div>
+      <div style="display:flex;gap:10px">
+        <button type="button" id="conflict-keep-server" style="flex:1">Keep Server</button>
+        <button type="button" id="conflict-keep-mine" class="primary" style="flex:1">Keep Mine</button>
+      </div>
     </div>
   </div>
 
