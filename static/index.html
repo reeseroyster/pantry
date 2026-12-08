@@ -26,6 +26,11 @@
 
       <!-- Native app: Host on This Computer, Connect to Server, or Local Offline Mode -->
       <div id="connect-form" class="hidden">
+        <div id="connect-saved-wrap" class="hidden" style="margin-bottom:16px">
+          <div style="font-size:12px;color:var(--muted);margin-bottom:6px;text-transform:uppercase;letter-spacing:0.04em">Saved Households</div>
+          <div id="connect-saved-list"></div>
+          <div style="text-align:center;margin:12px 0;color:var(--muted);font-size:13px">or add a new one</div>
+        </div>
         <div id="host-computer-wrap" class="hidden" style="margin-bottom:14px">
           <button type="button" id="host-computer-btn" class="primary" style="width:100%">Host on This Computer</button>
           <div style="text-align:center;margin:12px 0;color:var(--muted);font-size:13px">or connect to an existing server</div>
@@ -291,13 +296,17 @@
         </div>
 
         <div id="connection-panel" class="panel hidden">
-          <h2>Connection</h2>
+          <h2>Households &amp; Connection</h2>
           <p id="connection-desc" class="sub"></p>
           <div id="host-lan-box" class="invite-box hidden" style="margin-bottom:12px">
             <span id="host-lan-url"></span>
             <button type="button" class="small" id="copy-lan-btn">Copy URL</button>
           </div>
-          <button type="button" id="switch-mode-btn">Switch Server / Mode</button>
+          <div id="saved-households-wrap" class="hidden" style="margin-bottom:14px">
+            <div style="font-size:12px;color:var(--muted);margin-bottom:6px;text-transform:uppercase;letter-spacing:0.04em">Switch Household</div>
+            <div id="saved-households-list"></div>
+          </div>
+          <button type="button" id="switch-mode-btn">Add / Connect Another Household</button>
         </div>
 
         <div class="panel">

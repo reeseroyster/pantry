@@ -684,6 +684,17 @@ def create_invite(admin: dict[str, Any] = Depends(require_admin)) -> dict[str, A
     return {"code": code, "expires_at": expires}
 
 
+@app.delete("/api/invites/{code}")
+async def delete_invite(code: str, user: dict = Depends(require_admin)):
+    with get_db() as conn:
+        res = conn.execute("DELETE FROM invites WHERE code = ?", (code.upper(),))
+        if res.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Invite not found")
+        log_activity(conn, user["username"], "invite_revoke", f"Revoked invite {code.upper()}")
+    await broadcast("member_updated", {})
+    return {"deleted": True}
+
+
 # ---------- Items & Inventory ----------
 
 @app.get("/api/items")

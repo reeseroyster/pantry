@@ -470,6 +470,13 @@ public class PantryHostServer extends NanoHTTPD {
             return jsonResp(Response.Status.CREATED, new JSONObject().put("code", code).put("expires_at", exp));
         }
 
+        if (uri.startsWith("/api/invites/") && m == Method.DELETE) {
+            if (!"admin".equals(user.getString("role"))) return errResp(Response.Status.FORBIDDEN, "Admin required");
+            String code = uri.substring("/api/invites/".length()).trim().toUpperCase(Locale.US);
+            db.delete("invites", "code=?", new String[]{code});
+            return jsonResp(Response.Status.OK, new JSONObject().put("deleted", true));
+        }
+
         if (uri.equals("/api/items") && m == Method.GET) {
             JSONArray items = new JSONArray();
             try (Cursor c = db.rawQuery("SELECT * FROM items ORDER BY sort_order ASC, LOWER(name) ASC", null)) {

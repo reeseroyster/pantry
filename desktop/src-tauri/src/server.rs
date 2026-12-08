@@ -702,6 +702,23 @@ async fn create_invite(
     Ok((StatusCode::CREATED, Json(json!({ "code": code, "expires_at": exp }))))
 }
 
+async fn delete_invite(
+    State(st): State<AppState>,
+    AxumPath(code): AxumPath<String>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _g = st.db_lock.lock().unwrap();
+    let conn = open_db(&st.db_path)?;
+    let admin = auth_user(&conn, extract_token(&headers, &q))?;
+    if admin.role != "admin" {
+        return Err(err(StatusCode::FORBIDDEN, "Admin access required"));
+    }
+    let _ = conn.execute("DELETE FROM invites WHERE code = ?1", params![code.to_uppercase()]);
+    broadcast(&st, "member_updated");
+    Ok(Json(json!({ "deleted": true })))
+}
+
 async fn list_items(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1158,6 +1175,7 @@ pub async fn run_server(db_path: PathBuf, static_dir: PathBuf, port: u16) -> Res
         .route("/api/members", get(list_members).post(create_member))
         .route("/api/members/:id", delete(delete_member))
         .route("/api/invites", post(create_invite))
+        .route("/api/invites/:code", delete(delete_invite))
         .route("/api/items", get(list_items).post(create_item))
         .route("/api/items/reorder", post(reorder_items))
         .route("/api/items/:id", patch(update_item).delete(delete_item))

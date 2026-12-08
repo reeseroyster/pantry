@@ -393,6 +393,107 @@
     el.classList.remove("hidden");
   }
 
+  // ---------- Saved Households (Multi-Family Quick Switch) ----------
+  function loadProfiles() {
+    try { return JSON.parse(localStorage.getItem("pantry_profiles") || "[]"); }
+    catch { return []; }
+  }
+  function saveProfiles(list) {
+    localStorage.setItem("pantry_profiles", JSON.stringify(list));
+  }
+  function profileKey(mode, url) {
+    return `${mode}:${(url || "").replace(/\/+$/, "").toLowerCase()}`;
+  }
+  function rememberCurrentProfile() {
+    if (!isNative || !state.mode || !state.user) return;
+    const key = profileKey(state.mode, state.mode === "host" ? "local-host" : state.serverUrl);
+    const list = loadProfiles();
+    const entry = {
+      key,
+      name: state.householdName || "Household",
+      mode: state.mode,
+      serverUrl: state.serverUrl || "",
+      lanUrl: state.lanUrl || "",
+      token: state.token || "",
+      username: state.user.username || "",
+    };
+    const idx = list.findIndex((p) => p.key === key);
+    if (idx >= 0) list[idx] = entry;
+    else list.unshift(entry);
+    saveProfiles(list);
+  }
+  async function switchToProfile(key) {
+    const p = loadProfiles().find((x) => x.key === key);
+    if (!p) return;
+    if (state.sse) { state.sse.close(); state.sse = null; }
+    state.mode = p.mode;
+    state.serverUrl = p.serverUrl || "";
+    state.lanUrl = p.lanUrl || "";
+    state.token = p.token || "";
+    localStorage.setItem("pantry_mode", state.mode);
+    if (state.serverUrl) localStorage.setItem("pantry_server_url", state.serverUrl);
+    else localStorage.removeItem("pantry_server_url");
+    if (state.lanUrl) localStorage.setItem("pantry_lan_url", state.lanUrl);
+    else localStorage.removeItem("pantry_lan_url");
+    if (state.token) localStorage.setItem("pantry_token", state.token);
+    else localStorage.removeItem("pantry_token");
+    await boot();
+    toast(`Switched to ${p.name}`);
+  }
+  function removeProfile(key) {
+    const list = loadProfiles().filter((x) => x.key !== key);
+    saveProfiles(list);
+    renderSavedHouseholds();
+    toast("Removed saved household");
+  }
+  function renderSavedHouseholds() {
+    if (!isNative) return;
+    const list = loadProfiles();
+    const activeKey = profileKey(state.mode, state.mode === "host" ? "local-host" : state.serverUrl);
+
+    const buildRows = (includeActive) =>
+      list
+        .map((p) => {
+          const isActive = p.key === activeKey && !$("#app-view").classList.contains("hidden");
+          const sub = p.mode === "host"
+            ? `Hosted on this device${p.lanUrl ? " · " + p.lanUrl : ""}`
+            : p.mode === "local"
+            ? "Offline local storage"
+            : p.serverUrl;
+          return `
+            <div class="invite-box" style="margin-bottom:8px;align-items:center;gap:8px;${isActive ? "border-color:var(--accent);background:#122724;" : ""}">
+              <div style="flex:1;min-width:0;overflow:hidden">
+                <div style="font-weight:600;color:var(--text);font-size:14px">${esc(p.name)}${isActive ? ' <span class="badge">Active</span>' : ""}</div>
+                <div style="font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(sub)}</div>
+              </div>
+              ${!isActive || includeActive ? `<button type="button" class="small primary" data-switch-profile="${esc(p.key)}">Open</button>` : ""}
+              <button type="button" class="small danger" data-remove-profile="${esc(p.key)}" title="Remove saved household">✕</button>
+            </div>
+          `;
+        })
+        .join("");
+
+    const famWrap = $("#saved-households-wrap");
+    const famList = $("#saved-households-list");
+    if (famWrap && famList) {
+      famWrap.classList.toggle("hidden", list.length === 0);
+      famList.innerHTML = buildRows(false);
+    }
+    const connWrap = $("#connect-saved-wrap");
+    const connList = $("#connect-saved-list");
+    if (connWrap && connList) {
+      connWrap.classList.toggle("hidden", list.length === 0);
+      connList.innerHTML = buildRows(true);
+    }
+
+    document.querySelectorAll("[data-switch-profile]").forEach((btn) => {
+      btn.onclick = () => switchToProfile(btn.dataset.switchProfile);
+    });
+    document.querySelectorAll("[data-remove-profile]").forEach((btn) => {
+      btn.onclick = () => removeProfile(btn.dataset.removeProfile);
+    });
+  }
+
   // ---------- Boot & Auth ----------
   async function boot() {
     if (!isNative && "serviceWorker" in navigator) {
@@ -491,6 +592,7 @@
       $("#auth-sub").textContent = canHostLocally
         ? "Host a household server on this device, or connect to an existing one."
         : "Connect to a self-hosted server or store data locally on this device.";
+      renderSavedHouseholds();
     } else if (mode === "setup") {
       $("#auth-title").textContent = "Create Your Household";
       $("#auth-sub").textContent = "Set up an admin account to get started.";
@@ -529,6 +631,8 @@
           $("#host-lan-url").textContent = state.lanUrl;
         }
       }
+      rememberCurrentProfile();
+      renderSavedHouseholds();
     }
     await Promise.all([refreshItems(), refreshMembers()]);
     if (state.mode !== "local") connectSSE();
@@ -886,10 +990,23 @@
         return `
         <div class="invite-box">
           <span>${esc(inv.code)}</span>
-          <button class="small" data-copy="${esc(url)}">Copy Link</button>
+          <div style="display:flex;gap:6px;flex-shrink:0">
+            <button class="small" data-copy="${esc(url)}">Copy Link</button>
+            <button class="small danger" data-revoke-invite="${esc(inv.code)}" title="Delete invite link">✕</button>
+          </div>
         </div>`;
       })
       .join("");
+
+    $$("[data-revoke-invite]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api(`/api/invites/${encodeURIComponent(btn.dataset.revokeInvite)}`, { method: "DELETE" });
+          await refreshMembers();
+          toast("Invite link deleted");
+        } catch (err) { toast(err.message); }
+      };
+    });
   }
 
   function renderActivity() {
