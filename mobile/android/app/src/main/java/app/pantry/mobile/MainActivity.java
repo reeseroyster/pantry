@@ -242,6 +242,26 @@ public class MainActivity extends AppCompatActivity {
 
     private class NativeBridge {
         @JavascriptInterface
+        public String startHostServer() {
+            boolean ok = PantryHostService.ensureStarted(MainActivity.this);
+            runOnUiThread(() -> {
+                Intent svc = new Intent(MainActivity.this, PantryHostService.class);
+                ContextCompat.startForegroundService(MainActivity.this, svc);
+            });
+            String ip = PantryHostServer.detectWifiIp();
+            try {
+                return new org.json.JSONObject()
+                        .put("ok", ok)
+                        .put("local_url", "http://127.0.0.1:" + PantryHostServer.PORT)
+                        .put("lan_url", "http://" + ip + ":" + PantryHostServer.PORT)
+                        .put("port", PantryHostServer.PORT)
+                        .toString();
+            } catch (Exception e) {
+                return "{\"ok\":false}";
+            }
+        }
+
+        @JavascriptInterface
         public void scanBarcode() {
             runOnUiThread(() -> {
                 Intent i = new Intent(MainActivity.this, BarcodeScannerActivity.class);

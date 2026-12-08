@@ -24,19 +24,31 @@
     location.protocol === "capacitor:"
   );
 
-  async function startDesktopHost() {
-    const invoke = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
-    if (!invoke) throw new Error("Desktop host API unavailable");
-    const info = await invoke("start_host_server");
-    // Wait briefly for Axum listener to bind
-    for (let i = 0; i < 20; i++) {
-      try {
-        const r = await fetch(`${info.local_url}/api/health`);
-        if (r.ok) break;
-      } catch {}
-      await new Promise((res) => setTimeout(res, 120));
+  const canHostLocally = Boolean(
+    isTauriDesktop ||
+    (window.PantryNative && typeof window.PantryNative.startHostServer === "function")
+  );
+
+  async function startLocalHost() {
+    if (isTauriDesktop) {
+      const invoke = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
+      if (!invoke) throw new Error("Desktop host API unavailable");
+      const info = await invoke("start_host_server");
+      for (let i = 0; i < 20; i++) {
+        try {
+          const r = await fetch(`${info.local_url}/api/health`);
+          if (r.ok) break;
+        } catch {}
+        await new Promise((res) => setTimeout(res, 120));
+      }
+      return info;
     }
-    return info;
+    if (window.PantryNative && typeof window.PantryNative.startHostServer === "function") {
+      const info = JSON.parse(window.PantryNative.startHostServer());
+      if (!info.ok) throw new Error("Could not start local host server");
+      return info;
+    }
+    throw new Error("Local host API unavailable");
   }
 
   const state = {
@@ -390,8 +402,9 @@
 
     if (isNative) {
       $("#change-server-btn").classList.remove("hidden");
-      if (isTauriDesktop) {
+      if (canHostLocally) {
         $("#host-computer-wrap").classList.remove("hidden");
+        $("#host-computer-btn").textContent = isTauriDesktop ? "Host on This Computer" : "Host on This Phone";
         $("#connect-server-btn").classList.remove("primary");
         $("#offline-divider").classList.add("hidden");
         $("#use-local-btn").classList.add("hidden");
@@ -400,9 +413,9 @@
         showAuth("connect");
         return;
       }
-      if (state.mode === "host" && isTauriDesktop) {
+      if (state.mode === "host" && canHostLocally) {
         try {
-          const info = await startDesktopHost();
+          const info = await startLocalHost();
           state.serverUrl = info.local_url;
           state.lanUrl = info.lan_url;
           localStorage.setItem("pantry_server_url", info.local_url);
@@ -475,8 +488,8 @@
     if (mode === "connect") {
       $("#server-url").value = state.mode === "host" ? "" : (state.serverUrl || "");
       $("#auth-title").textContent = "Pantry";
-      $("#auth-sub").textContent = isTauriDesktop
-        ? "Host a household server on this computer, or connect to an existing one."
+      $("#auth-sub").textContent = canHostLocally
+        ? "Host a household server on this device, or connect to an existing one."
         : "Connect to a self-hosted server or store data locally on this device.";
     } else if (mode === "setup") {
       $("#auth-title").textContent = "Create Your Household";
@@ -507,7 +520,7 @@
         state.mode === "local"
           ? "Running locally on this device."
           : isHost
-          ? "Hosting Pantry server on this computer. Connect phones on your Wi-Fi using the URL below:"
+          ? "Hosting Pantry server on this device. Connect other devices on your Wi-Fi using the URL below:"
           : `Connected to ${state.serverUrl}`;
       const lanBox = $("#host-lan-box");
       if (lanBox) {
