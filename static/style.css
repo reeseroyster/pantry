@@ -224,7 +224,8 @@ label {
   display: inline-block;
   margin-right: 4px;
 }
-.live-dot.off { background: var(--amber); }
+.live-dot.off { background: var(--red); box-shadow: 0 0 6px rgba(239, 68, 68, 0.55); }
+.live-dot.syncing { background: var(--amber); }
 
 .main {
   max-width: 980px;

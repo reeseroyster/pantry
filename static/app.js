@@ -359,6 +359,273 @@
     return Promise.resolve({});
   }
 
+  // ---------- Offline Cache, Status Dot & Sync Queue ----------
+  let connStatus = "online"; // "online" | "off" | "syncing"
+  let reconnectTimer = null;
+  let flushingQueue = false;
+
+  function activeStorageKey() {
+    if (state.mode === "host") return "host:local";
+    return `server:${(state.serverUrl || location.origin).replace(/\/+$/, "").toLowerCase()}`;
+  }
+  function loadCachedItems() {
+    try { return JSON.parse(localStorage.getItem(`pantry_cache_${activeStorageKey()}`) || "[]"); }
+    catch { return []; }
+  }
+  function saveCachedItems(items) {
+    try { localStorage.setItem(`pantry_cache_${activeStorageKey()}`, JSON.stringify(items || [])); }
+    catch {}
+  }
+  function loadOfflineQueue() {
+    try { return JSON.parse(localStorage.getItem(`pantry_queue_${activeStorageKey()}`) || "[]"); }
+    catch { return []; }
+  }
+  function saveOfflineQueue(q) {
+    try { localStorage.setItem(`pantry_queue_${activeStorageKey()}`, JSON.stringify(q || [])); }
+    catch {}
+  }
+
+  function setConnStatus(status) {
+    connStatus = status;
+    const dots = [$("#live-dot"), $("#side-live-dot")].filter(Boolean);
+    dots.forEach((d) => {
+      d.classList.remove("off", "syncing");
+      if (status === "off") d.classList.add("off");
+      else if (status === "syncing") d.classList.add("syncing");
+    });
+    const qLen = loadOfflineQueue().length;
+    if (state.user) {
+      const base = `${state.user.display_name || state.user.username} (${state.user.role})`;
+      const suffix = status === "off"
+        ? (qLen > 0 ? ` · offline (${qLen} queued)` : " · offline")
+        : status === "syncing"
+        ? " · syncing..."
+        : "";
+      if ($("#user-label")) $("#user-label").textContent = base + suffix;
+      if ($("#side-user-label")) $("#side-user-label").textContent = base + suffix;
+    }
+    if (status === "off") startReconnectLoop();
+    else if (status === "online") stopReconnectLoop();
+  }
+
+  function startReconnectLoop() {
+    if (reconnectTimer || state.mode === "local") return;
+    reconnectTimer = setInterval(async () => {
+      if (state.mode === "local") { stopReconnectLoop(); return; }
+      try {
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 3000);
+        const r = await fetch(`${state.serverUrl || ""}/api/health`, { signal: ctrl.signal });
+        clearTimeout(tid);
+        if (r.ok) {
+          stopReconnectLoop();
+          await flushOfflineQueue();
+          connectSSE();
+        }
+      } catch {}
+    }, 5000);
+  }
+
+  function stopReconnectLoop() {
+    if (reconnectTimer) {
+      clearInterval(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+
+  function recomputeItemFields(it) {
+    const qty = Math.max(0, Number(it.quantity || 0));
+    const minQ = Math.max(0, Number(it.min_quantity || 0));
+    const manual = Boolean(it.manual_list);
+    const rLow = Boolean(it.running_low);
+    const customNeed = Math.max(0, Number(it.need_qty || 0));
+    const shortage = Math.max(0, minQ - qty);
+    const isOut = qty === 0 && (minQ > 0 || manual);
+    const isRunningLow = qty > 0 && (rLow || shortage > 0);
+    const onList = isOut || isRunningLow || manual;
+    const defaultNeed = shortage > 0 ? shortage : (rLow || manual ? 1 : 0);
+    const needed = onList && customNeed > 0 ? customNeed : defaultNeed;
+    return { ...it, quantity: qty, min_quantity: minQ, manual_list: manual, running_low: rLow, need_qty: customNeed, on_list: onList, is_out: isOut, low_stock: isRunningLow, needed };
+  }
+
+  function applyOfflineMutation(path, opts) {
+    const method = (opts.method || "GET").toUpperCase();
+    const body = opts.body && !(opts.body instanceof FormData) ? opts.body : {};
+    const queue = loadOfflineQueue();
+    let items = state.items.slice();
+    let result = { ok: true, offline: true };
+
+    if (path === "/api/items" && method === "POST") {
+      const tempId = -Date.now();
+      const created = recomputeItemFields({
+        id: tempId,
+        name: (body.name || "").trim(),
+        category: body.category || "Groceries",
+        location: body.location || "Pantry",
+        quantity: body.quantity ?? 1,
+        min_quantity: body.min_quantity ?? 1,
+        unit: body.unit || "",
+        barcode: body.barcode || "",
+        manual_list: Boolean(body.manual_list),
+        running_low: false,
+        need_qty: 0,
+        in_cart: false,
+        cart_qty: 0,
+        notes: body.notes || "",
+        sort_order: items.length,
+        updated_by: state.user?.username || "",
+        updated_at: new Date().toISOString(),
+        created_at: new Date().toISOString(),
+      });
+      items.push(created);
+      queue.push({ path, method, body, tempId });
+      result = { item: created, offline: true };
+    } else if (path === "/api/items/reorder" && method === "POST") {
+      const ids = body.ids || [];
+      const orderMap = new Map(ids.map((id, i) => [id, i]));
+      items = items.map((it) => orderMap.has(it.id) ? { ...it, sort_order: orderMap.get(it.id) } : it);
+      items.sort((a, b) => (a.sort_order - b.sort_order) || a.name.localeCompare(b.name));
+      queue.push({ path, method, body });
+    } else if (path === "/api/shopping/checkout" && method === "POST") {
+      let restocked = 0;
+      items = items.map((it) => {
+        if (!it.in_cart) return it;
+        restocked++;
+        return recomputeItemFields({ ...it, quantity: it.quantity + Math.max(1, it.cart_qty || 1), manual_list: false, running_low: false, need_qty: 0, in_cart: false, cart_qty: 0 });
+      });
+      queue.push({ path, method, body });
+      result = { restocked_count: restocked, offline: true };
+    } else if (path === "/api/receipt/commit" && method === "POST") {
+      const entries = body.entries || [];
+      entries.forEach((e) => {
+        const qty = Math.max(1, Number(e.quantity || 1));
+        const idx = items.findIndex((it) => (e.matched_item_id && it.id === e.matched_item_id) || (e.barcode && it.barcode === e.barcode) || it.name.toLowerCase() === (e.name || "").trim().toLowerCase());
+        if (idx >= 0) {
+          items[idx] = recomputeItemFields({ ...items[idx], quantity: items[idx].quantity + qty, barcode: items[idx].barcode || e.barcode || "", manual_list: false, running_low: false, need_qty: 0, in_cart: false, cart_qty: 0 });
+        } else {
+          items.push(recomputeItemFields({ id: -Date.now() - Math.floor(Math.random() * 1000), name: (e.name || "Item").trim(), category: "Groceries", location: "Pantry", quantity: qty, min_quantity: 1, unit: "", barcode: e.barcode || "", manual_list: false, running_low: false, need_qty: 0, in_cart: false, cart_qty: 0, notes: "", sort_order: items.length }));
+        }
+      });
+      queue.push({ path, method, body });
+      result = { applied_count: entries.length, offline: true };
+    } else {
+      const m = path.match(/^\/api\/items\/(-?\d+)(?:\/([a-z-]+))?$/);
+      if (m) {
+        const id = Number(m[1]);
+        const sub = m[2] || "";
+        const idx = items.findIndex((x) => x.id === id);
+        if (idx >= 0) {
+          let it = { ...items[idx] };
+          if (method === "DELETE" && !sub) {
+            items.splice(idx, 1);
+            queue.push({ path, method, body });
+            result = { deleted: true, offline: true };
+          } else if (method === "POST" && sub === "adjust") {
+            const delta = Number(body.delta || 0);
+            const nq = Math.max(0, it.quantity + delta);
+            it.quantity = nq;
+            if (delta > 0) { it.running_low = false; it.need_qty = 0; if (nq >= it.min_quantity) it.manual_list = false; }
+            if (nq === 0) it.running_low = false;
+            items[idx] = recomputeItemFields(it);
+            queue.push({ path, method, body });
+            result = { item: items[idx], offline: true };
+          } else if (method === "POST" && sub === "mark-out") {
+            it.quantity = 0;
+            it.min_quantity = Math.max(1, it.min_quantity);
+            it.running_low = false;
+            items[idx] = recomputeItemFields(it);
+            queue.push({ path, method, body });
+            result = { item: items[idx], offline: true };
+          } else if (method === "POST" && sub === "toggle-low") {
+            it.running_low = !it.running_low;
+            items[idx] = recomputeItemFields(it);
+            queue.push({ path, method, body });
+            result = { item: items[idx], offline: true };
+          } else if (method === "PATCH" && !sub) {
+            Object.assign(it, body);
+            if ("in_cart" in body && !("cart_qty" in body)) {
+              it.cart_qty = body.in_cart ? Math.max(1, it.needed || 1) : 0;
+            }
+            items[idx] = recomputeItemFields(it);
+            queue.push({ path, method, body });
+            result = { item: items[idx], offline: true };
+          }
+        }
+      }
+    }
+
+    state.items = items;
+    saveCachedItems(items);
+    saveOfflineQueue(queue);
+    setConnStatus("off");
+    renderAll();
+    return result;
+  }
+
+  async function flushOfflineQueue() {
+    if (flushingQueue || state.mode === "local") return;
+    const queue = loadOfflineQueue();
+    if (!queue.length) {
+      setConnStatus("online");
+      try { await refreshItems(); } catch {}
+      return;
+    }
+    flushingQueue = true;
+    setConnStatus("syncing");
+    const idMap = new Map();
+    const remaining = [];
+    let synced = 0;
+    try {
+      for (let i = 0; i < queue.length; i++) {
+        const op = queue[i];
+        let reqPath = op.path;
+        let reqBody = op.body;
+        // Remap any negative tempId created while offline
+        const m = reqPath.match(/^\/api\/items\/(-\d+)(.*)$/);
+        if (m && idMap.has(Number(m[1]))) {
+          reqPath = `/api/items/${idMap.get(Number(m[1]))}${m[2]}`;
+        }
+        if (reqPath === "/api/items/reorder" && reqBody && Array.isArray(reqBody.ids)) {
+          reqBody = { ids: reqBody.ids.map((x) => idMap.get(x) ?? x).filter((x) => x > 0) };
+        }
+        try {
+          const headers = { "Content-Type": "application/json" };
+          if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
+          const res = await fetch((state.serverUrl || "") + reqPath, {
+            method: op.method,
+            credentials: state.serverUrl ? "omit" : "same-origin",
+            headers,
+            body: reqBody && op.method !== "GET" ? JSON.stringify(reqBody) : undefined,
+          });
+          if (res.ok) {
+            const data = await res.json().catch(() => ({}));
+            if (op.tempId && data.item && data.item.id) {
+              idMap.set(op.tempId, data.item.id);
+            }
+            synced++;
+          } else if (res.status >= 500) {
+            remaining.push(...queue.slice(i));
+            break;
+          }
+          // 4xx (e.g. item already deleted on server) -> drop safely
+        } catch {
+          remaining.push(...queue.slice(i));
+          break;
+        }
+      }
+      saveOfflineQueue(remaining);
+      if (remaining.length === 0) {
+        setConnStatus("online");
+        await refreshItems();
+        if (synced > 0) toast(`Synced ${synced} offline ${synced === 1 ? "change" : "changes"}`);
+      } else {
+        setConnStatus("off");
+      }
+    } finally {
+      flushingQueue = false;
+    }
+  }
+
   async function api(path, opts = {}) {
     if (state.mode === "local") {
       return localApi(path, opts);
@@ -368,15 +635,34 @@
       headers["Authorization"] = `Bearer ${state.token}`;
     }
     const url = (state.serverUrl || "") + path;
-    const res = await fetch(url, {
-      credentials: state.serverUrl ? "omit" : "same-origin",
-      headers,
-      ...opts,
-      body:
-        opts.body && !(opts.body instanceof FormData)
-          ? JSON.stringify(opts.body)
-          : opts.body,
-    });
+    const method = (opts.method || "GET").toUpperCase();
+    let res;
+    try {
+      res = await fetch(url, {
+        credentials: state.serverUrl ? "omit" : "same-origin",
+        headers,
+        ...opts,
+        body:
+          opts.body && !(opts.body instanceof FormData)
+            ? JSON.stringify(opts.body)
+            : opts.body,
+      });
+    } catch (netErr) {
+      // Network unreachable: serve cached items on GET, or queue mutation optimistically
+      if (method === "GET" && path === "/api/items") {
+        setConnStatus("off");
+        return { items: loadCachedItems(), activity: state.activity || [], offline: true };
+      }
+      if (method === "GET" && path === "/api/members") {
+        setConnStatus("off");
+        return { members: state.members || [], invites: state.invites || [], offline: true };
+      }
+      if (method !== "GET" && (path.startsWith("/api/items") || path.startsWith("/api/shopping") || path.startsWith("/api/receipt"))) {
+        return applyOfflineMutation(path, opts);
+      }
+      setConnStatus("off");
+      throw netErr;
+    }
     const text = await res.text();
     let data = {};
     try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text }; }
@@ -543,6 +829,18 @@
     try {
       st = await api("/api/auth/status");
     } catch (err) {
+      const saved = loadProfiles().find((p) => p.key === profileKey(state.mode, state.mode === "host" ? "local-host" : state.serverUrl));
+      if (isNative && saved && saved.token) {
+        state.householdName = saved.name || "Pantry";
+        state.categories = DEFAULT_CATEGORIES;
+        state.locations = DEFAULT_LOCATIONS;
+        populateSelects();
+        state.user = { id: 0, username: saved.username || "offline", display_name: saved.username || "Offline", role: "member" };
+        await enterApp();
+        setConnStatus("off");
+        toast("Host offline — changes will sync when reconnected");
+        return;
+      }
       if (isNative) {
         showAuth("connect");
         showAuthError(`Could not reach server: ${err.message}`);
@@ -574,7 +872,8 @@
     }
 
     state.user = st.user;
-    enterApp();
+    await enterApp();
+    if (loadOfflineQueue().length > 0) flushOfflineQueue();
   }
 
   function showAuth(mode) {
@@ -641,32 +940,38 @@
 
   function connectSSE() {
     if (state.sse) state.sse.close();
-    const dot = $("#live-dot");
     const base = state.serverUrl || "";
     const qs = state.token ? `?token=${encodeURIComponent(state.token)}` : "";
     const es = new EventSource(`${base}/api/events${qs}`);
     state.sse = es;
     es.onopen = () => {
-      dot.classList.remove("off");
-      if ($("#side-live-dot")) $("#side-live-dot").classList.remove("off");
+      if (loadOfflineQueue().length > 0) {
+        flushOfflineQueue();
+      } else {
+        setConnStatus("online");
+      }
     };
     es.onerror = () => {
-      dot.classList.add("off");
-      if ($("#side-live-dot")) $("#side-live-dot").classList.add("off");
+      setConnStatus("off");
     };
     es.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data);
-        if (msg.event === "items_updated") refreshItems();
+        if (msg.event === "items_updated" && !flushingQueue) refreshItems();
         if (msg.event === "member_updated") refreshMembers();
       } catch {}
     };
   }
 
+  window.addEventListener("online", () => {
+    if (state.mode !== "local" && state.user) flushOfflineQueue();
+  });
+
   async function refreshItems() {
     const data = await api("/api/items");
     state.items = data.items || [];
     state.activity = data.activity || [];
+    if (!data.offline) saveCachedItems(state.items);
     renderAll();
   }
 
