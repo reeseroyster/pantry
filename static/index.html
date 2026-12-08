@@ -24,14 +24,18 @@
       <p id="auth-sub" class="auth-sub">Household inventory &amp; shopping list</p>
       <div id="auth-error" class="error-msg hidden"></div>
 
-      <!-- Native app: Connect to Server or Local Offline Mode -->
+      <!-- Native app: Host on This Computer, Connect to Server, or Local Offline Mode -->
       <div id="connect-form" class="hidden">
+        <div id="host-computer-wrap" class="hidden" style="margin-bottom:14px">
+          <button type="button" id="host-computer-btn" class="primary" style="width:100%">Host on This Computer</button>
+          <div style="text-align:center;margin:12px 0;color:var(--muted);font-size:13px">or connect to an existing server</div>
+        </div>
         <div class="form-group">
           <label for="server-url">Server URL</label>
           <input id="server-url" type="url" placeholder="https://your-server.example.com" />
         </div>
         <button type="button" id="connect-server-btn" class="primary" style="width:100%">Connect to Server</button>
-        <div style="text-align:center;margin:14px 0;color:var(--muted);font-size:13px">or</div>
+        <div id="offline-divider" style="text-align:center;margin:14px 0;color:var(--muted);font-size:13px">or</div>
         <button type="button" id="use-local-btn" style="width:100%">Use Locally (Offline)</button>
       </div>
 
@@ -289,6 +293,10 @@
         <div id="connection-panel" class="panel hidden">
           <h2>Connection</h2>
           <p id="connection-desc" class="sub"></p>
+          <div id="host-lan-box" class="invite-box hidden" style="margin-bottom:12px">
+            <span id="host-lan-url"></span>
+            <button type="button" class="small" id="copy-lan-btn">Copy URL</button>
+          </div>
           <button type="button" id="switch-mode-btn">Switch Server / Mode</button>
         </div>
 

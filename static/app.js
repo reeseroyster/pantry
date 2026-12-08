@@ -10,19 +10,39 @@
     "Fridge", "Freezer", "Pantry", "Kitchen", "Bathroom", "Laundry", "Storage",
   ];
 
+  const isTauriDesktop = Boolean(
+    window.__TAURI_INTERNALS__ ||
+    location.hostname === "tauri.localhost" ||
+    location.protocol === "tauri:"
+  );
+
   const isNative = Boolean(
     window.PANTRY_NATIVE ||
-    window.__TAURI_INTERNALS__ ||
+    isTauriDesktop ||
     location.hostname === "appassets.androidplatform.net" ||
-    location.hostname === "tauri.localhost" ||
     location.protocol === "pantry:" ||
-    location.protocol === "tauri:" ||
     location.protocol === "capacitor:"
   );
 
+  async function startDesktopHost() {
+    const invoke = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
+    if (!invoke) throw new Error("Desktop host API unavailable");
+    const info = await invoke("start_host_server");
+    // Wait briefly for Axum listener to bind
+    for (let i = 0; i < 20; i++) {
+      try {
+        const r = await fetch(`${info.local_url}/api/health`);
+        if (r.ok) break;
+      } catch {}
+      await new Promise((res) => setTimeout(res, 120));
+    }
+    return info;
+  }
+
   const state = {
-    mode: isNative ? (localStorage.getItem("pantry_mode") || "") : "server", // "" | "server" | "local"
+    mode: isNative ? (localStorage.getItem("pantry_mode") || "") : "server", // "" | "server" | "host" | "local"
     serverUrl: isNative ? (localStorage.getItem("pantry_server_url") || "").replace(/\/+$/, "") : "",
+    lanUrl: isNative ? (localStorage.getItem("pantry_lan_url") || "").replace(/\/+$/, "") : "",
     token: isNative ? (localStorage.getItem("pantry_token") || "") : "",
     user: null,
     householdName: "Pantry",
@@ -370,9 +390,28 @@
 
     if (isNative) {
       $("#change-server-btn").classList.remove("hidden");
+      if (isTauriDesktop) {
+        $("#host-computer-wrap").classList.remove("hidden");
+        $("#connect-server-btn").classList.remove("primary");
+        $("#offline-divider").classList.add("hidden");
+        $("#use-local-btn").classList.add("hidden");
+      }
       if (!state.mode) {
         showAuth("connect");
         return;
+      }
+      if (state.mode === "host" && isTauriDesktop) {
+        try {
+          const info = await startDesktopHost();
+          state.serverUrl = info.local_url;
+          state.lanUrl = info.lan_url;
+          localStorage.setItem("pantry_server_url", info.local_url);
+          localStorage.setItem("pantry_lan_url", info.lan_url);
+        } catch (err) {
+          showAuth("connect");
+          showAuthError(`Could not start local server: ${err.message || err}`);
+          return;
+        }
       }
       if (state.mode === "local") {
         state.householdName = "Local Pantry";
@@ -434,9 +473,11 @@
     showAuthError("");
 
     if (mode === "connect") {
-      $("#server-url").value = state.serverUrl || "";
+      $("#server-url").value = state.mode === "host" ? "" : (state.serverUrl || "");
       $("#auth-title").textContent = "Pantry";
-      $("#auth-sub").textContent = "Connect to a self-hosted server or store data locally on this device.";
+      $("#auth-sub").textContent = isTauriDesktop
+        ? "Host a household server on this computer, or connect to an existing one."
+        : "Connect to a self-hosted server or store data locally on this device.";
     } else if (mode === "setup") {
       $("#auth-title").textContent = "Create Your Household";
       $("#auth-sub").textContent = "Set up an admin account to get started.";
@@ -461,10 +502,20 @@
     $("#connection-panel").classList.toggle("hidden", !isNative);
     $("#logout-btn").classList.toggle("hidden", state.mode === "local");
     if (isNative) {
+      const isHost = state.mode === "host";
       $("#connection-desc").textContent =
         state.mode === "local"
           ? "Running locally on this device."
+          : isHost
+          ? "Hosting Pantry server on this computer. Connect phones on your Wi-Fi using the URL below:"
           : `Connected to ${state.serverUrl}`;
+      const lanBox = $("#host-lan-box");
+      if (lanBox) {
+        lanBox.classList.toggle("hidden", !isHost || !state.lanUrl);
+        if (isHost && state.lanUrl) {
+          $("#host-lan-url").textContent = state.lanUrl;
+        }
+      }
     }
     await Promise.all([refreshItems(), refreshMembers()]);
     if (state.mode !== "local") connectSSE();
@@ -817,7 +868,7 @@
 
     $("#invites-list").innerHTML = state.invites
       .map((inv) => {
-        const base = state.serverUrl || location.origin;
+        const base = (state.mode === "host" && state.lanUrl) ? state.lanUrl : (state.serverUrl || location.origin);
         const url = `${base}/?invite=${inv.code}`;
         return `
         <div class="invite-box">
@@ -1012,6 +1063,22 @@
   }
 
   // ---------- Event Listeners ----------
+  if ($("#host-computer-btn")) {
+    $("#host-computer-btn").addEventListener("click", async () => {
+      state.mode = "host";
+      state.token = "";
+      localStorage.setItem("pantry_mode", "host");
+      localStorage.removeItem("pantry_token");
+      await boot();
+    });
+  }
+
+  if ($("#copy-lan-btn")) {
+    $("#copy-lan-btn").addEventListener("click", () => {
+      if (state.lanUrl) navigator.clipboard.writeText(state.lanUrl).then(() => toast("Server URL copied"));
+    });
+  }
+
   $("#connect-server-btn").addEventListener("click", async () => {
     let url = $("#server-url").value.trim().replace(/\/+$/, "");
     if (!url) { showAuthError("Enter a server URL"); return; }
