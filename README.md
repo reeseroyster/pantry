@@ -1,6 +1,26 @@
-# Pantry
+<p align="center">
+  <img src="docs/banner.svg" alt="Pantry: Self-hosted household inventory and shopping list" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/reeseroyster/pantry/releases/latest">
+    <img src="https://img.shields.io/badge/Android-Download_APK-34d399?style=for-the-badge&logo=android&logoColor=062117" alt="Download Android APK" />
+  </a>
+  <img src="https://img.shields.io/badge/License-MIT-60a5fa?style=for-the-badge" alt="MIT License" />
+  <img src="https://img.shields.io/badge/Self--Hosted-SQLite_+_FastAPI-1f2630?style=for-the-badge" alt="Self-Hosted" />
+</p>
 
 Self-hosted household inventory and shopping list app. Track groceries and toiletries, mark items out when you finish them, and restock by barcode or receipt scan. Runs on your own server or offline on a phone, with live family sync and no external services.
+
+## Screenshots
+
+| Inventory (Desktop) | Shopping List (Desktop) |
+| :---: | :---: |
+| ![Inventory](docs/screenshots/inventory.png) | ![Shopping List](docs/screenshots/shopping.png) |
+
+| Inventory (Mobile) | Shopping List (Mobile) | Barcode & Receipt Scanner |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/mobile-inventory.png" width="230" alt="Mobile Inventory" /> | <img src="docs/screenshots/mobile-shopping.png" width="230" alt="Mobile Shopping List" /> | ![Scanner](docs/screenshots/scan.png) |
 
 ## How it works
 
@@ -39,11 +59,11 @@ docker build -t pantry .
 docker run -d --name pantry -p 8080:8080 -v pantry_data:/data pantry
 ```
 
-## Build mobile apps
+## Mobile apps
 
 ### Android
 
-Requires JDK 17+ and the Android SDK (`ANDROID_HOME`).
+Download the prebuilt APK from [Releases](https://github.com/reeseroyster/pantry/releases/latest), or build from source (requires JDK 17+ and Android SDK):
 
 ```bash
 cd mobile/android

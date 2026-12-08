@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="60%" stop-color="#111927"/>
+      <stop offset="100%" stop-color="#0c1f1c"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1f2937" stroke-width="1" opacity="0.45"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="320" rx="18" fill="url(#bg)"/>
+  <rect width="1200" height="320" rx="18" fill="url(#grid)"/>
+  <rect x="1" y="1" width="1198" height="318" rx="17" fill="none" stroke="#2c3543" stroke-width="2"/>
+
+  <!-- Left App Icon -->
+  <g transform="translate(64, 72)">
+    <rect width="144" height="144" rx="32" fill="#161b22" stroke="#2c3543" stroke-width="2"/>
+    <rect x="26" y="30" width="92" height="84" rx="14" fill="none" stroke="#34d399" stroke-width="7"/>
+    <line x1="26" y1="60" x2="118" y2="60" stroke="#34d399" stroke-width="6"/>
+    <line x1="26" y1="86" x2="118" y2="86" stroke="#34d399" stroke-width="6"/>
+    <rect x="38" y="39" width="16" height="15" rx="3" fill="#34d399"/>
+    <rect x="61" y="41" width="14" height="13" rx="3" fill="#60a5fa"/>
+    <rect x="38" y="67" width="26" height="13" rx="3" fill="#fbbf24"/>
+    <circle cx="98" cy="73" r="6.5" fill="#f87171"/>
+    <rect x="38" y="93" width="44" height="11" rx="3" fill="#34d399" opacity="0.85"/>
+  </g>
+
+  <!-- Title & Subtitle -->
+  <text x="242" y="132" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="60" font-weight="800" fill="#e6edf3" letter-spacing="-1">Pantry</text>
+  <text x="244" y="172" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="22" fill="#8b949e">Self-hosted household inventory, auto shopping list, barcode &amp; receipt scanning.</text>
+
+  <!-- Feature Pills -->
+  <g transform="translate(244, 198)" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="600">
+    <rect x="0" y="0" width="142" height="34" rx="17" fill="rgba(52,211,153,0.14)" stroke="rgba(52,211,153,0.45)"/>
+    <text x="71" y="22" text-anchor="middle" fill="#34d399">100% Local Data</text>
+
+    <rect x="154" y="0" width="150" height="34" rx="17" fill="rgba(96,165,250,0.14)" stroke="rgba(96,165,250,0.45)"/>
+    <text x="229" y="22" text-anchor="middle" fill="#60a5fa">Live Family Sync</text>
+
+    <rect x="316" y="0" width="164" height="34" rx="17" fill="rgba(251,191,36,0.14)" stroke="rgba(251,191,36,0.45)"/>
+    <text x="398" y="22" text-anchor="middle" fill="#fbbf24">Barcode + Receipt</text>
+
+    <rect x="492" y="0" width="174" height="34" rx="17" fill="rgba(248,113,113,0.14)" stroke="rgba(248,113,113,0.45)"/>
+    <text x="579" y="22" text-anchor="middle" fill="#f87171">Web • Android • iOS</text>
+  </g>
+
+  <!-- Subtle bottom accent bar -->
+  <rect x="64" y="276" width="1072" height="4" rx="2" fill="url(#accent)" opacity="0.7"/>
+</svg>
