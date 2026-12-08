@@ -3,11 +3,21 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/reeseroyster/pantry/releases/latest">
+  <a href="https://github.com/reeseroyster/pantry/releases/latest/download/pantry-android.apk">
     <img src="https://img.shields.io/badge/Android-Download_APK-34d399?style=for-the-badge&logo=android&logoColor=062117" alt="Download Android APK" />
   </a>
-  <img src="https://img.shields.io/badge/License-MIT-60a5fa?style=for-the-badge" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Self--Hosted-SQLite_+_FastAPI-1f2630?style=for-the-badge" alt="Self-Hosted" />
+  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/reeseroyster/pantry">
+    <img src="https://img.shields.io/badge/Obtainium-Auto_Updates-8b5cf6?style=for-the-badge&logo=android&logoColor=ffffff" alt="Get it on Obtainium" />
+  </a>
+  <a href="https://github.com/reeseroyster/pantry/releases/latest">
+    <img src="https://img.shields.io/badge/Linux-AppImage_%2F_DEB_%2F_RPM-f59e0b?style=for-the-badge&logo=linux&logoColor=062117" alt="Download for Linux" />
+  </a>
+  <a href="https://github.com/reeseroyster/pantry/releases/latest">
+    <img src="https://img.shields.io/badge/macOS-Universal_DMG-e6edf3?style=for-the-badge&logo=apple&logoColor=0d1117" alt="Download for macOS" />
+  </a>
+  <a href="https://github.com/reeseroyster/pantry/releases/latest">
+    <img src="https://img.shields.io/badge/Windows-EXE_%2F_MSI-60a5fa?style=for-the-badge&logo=windows&logoColor=062117" alt="Download for Windows" />
+  </a>
 </p>
 
 Self-hosted household inventory and shopping list app. Track groceries and toiletries, mark items out when you finish them, and restock by barcode or receipt scan. Runs on your own server or offline on a phone, with live family sync and no external services.
