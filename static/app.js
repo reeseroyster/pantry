@@ -704,24 +704,44 @@
     if (state.mode === "local") {
       return localApi(path, opts);
     }
+    const method = (opts.method || "GET").toUpperCase();
+    const isOfflineSafeMut = method !== "GET" && (path.startsWith("/api/items") || path.startsWith("/api/shopping") || path.startsWith("/api/receipt"));
+
+    // Instant 0ms offline path when we already know the host is disconnected
+    if (connStatus === "off") {
+      if (method === "GET" && path === "/api/items") {
+        return { items: loadCachedItems(), activity: state.activity || [], offline: true };
+      }
+      if (method === "GET" && path === "/api/members") {
+        return { members: state.members || [], invites: state.invites || [], offline: true };
+      }
+      if (isOfflineSafeMut) {
+        return applyOfflineMutation(path, opts);
+      }
+    }
+
     const headers = opts.body instanceof FormData ? {} : { "Content-Type": "application/json" };
     if (state.token) {
       headers["Authorization"] = `Bearer ${state.token}`;
     }
     const url = (state.serverUrl || "") + path;
-    const method = (opts.method || "GET").toUpperCase();
     let res;
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), isOfflineSafeMut ? 1500 : 6000);
     try {
       res = await fetch(url, {
         credentials: state.serverUrl ? "omit" : "same-origin",
         headers,
+        signal: ctrl.signal,
         ...opts,
         body:
           opts.body && !(opts.body instanceof FormData)
             ? JSON.stringify(opts.body)
             : opts.body,
       });
+      clearTimeout(tid);
     } catch (netErr) {
+      clearTimeout(tid);
       // Network unreachable: serve cached items on GET, or queue mutation optimistically
       if (method === "GET" && path === "/api/items") {
         setConnStatus("off");
@@ -731,7 +751,7 @@
         setConnStatus("off");
         return { members: state.members || [], invites: state.invites || [], offline: true };
       }
-      if (method !== "GET" && (path.startsWith("/api/items") || path.startsWith("/api/shopping") || path.startsWith("/api/receipt"))) {
+      if (isOfflineSafeMut) {
         return applyOfflineMutation(path, opts);
       }
       setConnStatus("off");
