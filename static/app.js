@@ -134,7 +134,7 @@
     }
     if (path === "/api/members" && method === "GET") {
       return Promise.resolve({
-        members: [{ id: 1, username: "this-phone", display_name: "This Phone (Offline)", role: "admin" }],
+        members: [{ id: 1, username: "local", display_name: "This Device (Offline)", role: "admin" }],
         invites: [],
       });
     }
@@ -375,8 +375,8 @@
         return;
       }
       if (state.mode === "local") {
-        state.householdName = "My Phone Pantry";
-        state.user = { id: 1, username: "this-phone", display_name: "Offline Mode", role: "member" };
+        state.householdName = "Local Pantry";
+        state.user = { id: 1, username: "local", display_name: "Offline Mode", role: "member" };
         enterApp();
         return;
       }
@@ -436,7 +436,7 @@
     if (mode === "connect") {
       $("#server-url").value = state.serverUrl || "";
       $("#auth-title").textContent = "Pantry";
-      $("#auth-sub").textContent = "Connect to a self-hosted server or run locally on this phone.";
+      $("#auth-sub").textContent = "Connect to a self-hosted server or store data locally on this device.";
     } else if (mode === "setup") {
       $("#auth-title").textContent = "Create Your Household";
       $("#auth-sub").textContent = "Set up an admin account to get started.";
@@ -463,7 +463,7 @@
     if (isNative) {
       $("#connection-desc").textContent =
         state.mode === "local"
-          ? "Running locally on this phone. Data stays on this device."
+          ? "Running locally on this device."
           : `Connected to ${state.serverUrl}`;
     }
     await Promise.all([refreshItems(), refreshMembers()]);
@@ -1140,6 +1140,18 @@
 
   $("#add-item-btn").onclick = () => openItemModal();
   if ($("#side-add-btn")) $("#side-add-btn").onclick = () => openItemModal();
+  if ($("#desk-inv-select-btn")) {
+    $("#desk-inv-select-btn").onclick = () => {
+      if (state.selectMode) exitSelectMode();
+      else { state.selectMode = true; renderInventory(); }
+    };
+  }
+  if ($("#desk-shop-select-btn")) {
+    $("#desk-shop-select-btn").onclick = () => {
+      if (state.shopSelectMode) exitShopSelectMode();
+      else { state.shopSelectMode = true; renderShopping(); }
+    };
+  }
 
   // Desktop keyboard shortcuts: / to search, N for new item, Esc to close/exit
   document.addEventListener("keydown", (e) => {
@@ -1748,14 +1760,20 @@
   document.addEventListener("click", async (e) => {
     if (suppressNextClick) { suppressNextClick = false; return; }
 
-    if (state.selectMode && !e.target.closest("#inv-list") && !e.target.closest("#select-bar")) {
+    if (
+      state.selectMode &&
+      !e.target.closest("#inv-list") &&
+      !e.target.closest("#select-bar") &&
+      !e.target.closest("#desk-inv-select-btn")
+    ) {
       exitSelectMode();
     }
     if (
       state.shopSelectMode &&
       !e.target.closest("#shop-out") &&
       !e.target.closest("#shop-low") &&
-      !e.target.closest("#shop-select-bar")
+      !e.target.closest("#shop-select-bar") &&
+      !e.target.closest("#desk-shop-select-btn")
     ) {
       exitShopSelectMode();
     }

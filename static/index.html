@@ -24,7 +24,7 @@
       <p id="auth-sub" class="auth-sub">Household inventory &amp; shopping list</p>
       <div id="auth-error" class="error-msg hidden"></div>
 
-      <!-- Native mobile: Connect to Server or Local On-Device Mode -->
+      <!-- Native app: Connect to Server or Local Offline Mode -->
       <div id="connect-form" class="hidden">
         <div class="form-group">
           <label for="server-url">Server URL</label>
@@ -32,7 +32,7 @@
         </div>
         <button type="button" id="connect-server-btn" class="primary" style="width:100%">Connect to Server</button>
         <div style="text-align:center;margin:14px 0;color:var(--muted);font-size:13px">or</div>
-        <button type="button" id="use-local-btn" style="width:100%">Use On This Phone Only (Offline)</button>
+        <button type="button" id="use-local-btn" style="width:100%">Use Locally (Offline)</button>
       </div>
 
       <!-- First-run setup -->
@@ -148,6 +148,7 @@
         </div>
         <div class="toolbar">
           <input id="inv-search" type="search" placeholder="Search groceries, toiletries, barcodes..." />
+          <button type="button" id="desk-inv-select-btn" class="desk-only">Select</button>
           <button id="add-item-btn" class="primary">+ Add Item</button>
         </div>
         <div id="inv-chips" class="chips"></div>
@@ -175,6 +176,7 @@
         </div>
         <div class="toolbar">
           <input id="shop-search" type="search" placeholder="Search shopping list..." />
+          <button type="button" id="desk-shop-select-btn" class="desk-only">Select</button>
           <button type="button" id="shop-add-item-btn" class="primary">+ Add Item</button>
         </div>
         <div id="shop-chips" class="chips"></div>
@@ -203,7 +205,7 @@
         <!-- Barcode sub-panel -->
         <div id="scan-barcode-panel" class="panel">
           <h2>Scan Barcode</h2>
-          <p class="sub">Point your phone camera at any UPC/EAN barcode. Unknown items can be saved in one tap.</p>
+          <p class="sub">Use a camera or USB/Bluetooth barcode scanner, or enter a barcode below. Unknown items save in one tap.</p>
           <div class="seg">
             <button class="mode-btn active" data-mode="cart">Add to Cart</button>
             <button class="mode-btn" data-mode="restock">Restock (+1)</button>
@@ -263,7 +265,7 @@
 
         <div id="admin-panel" class="panel hidden">
           <h2>Invite Family Member</h2>
-          <p class="sub">Generate a 7-day invite code they can use on their phone, or create their login right here.</p>
+          <p class="sub">Generate a 7-day invite code for another household member, or create their login right here.</p>
           <button id="gen-invite-btn" class="primary">Generate Invite Link</button>
           <div id="invites-list"></div>
 

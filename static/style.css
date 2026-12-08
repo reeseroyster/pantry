@@ -709,10 +709,7 @@ label {
 }
 
 /* Desktop Sidebar & Wide Split Layout */
-.sidebar {
-  display: none;
-}
-.desk-shop-aside {
+.sidebar, .desk-shop-aside, .desk-only {
   display: none;
 }
 .kbd-hint {
@@ -731,6 +728,7 @@ label {
 }
 
 @media (min-width: 900px) {
+  .desk-only { display: inline-flex; align-items: center; }
   .app-shell {
     display: flex;
     min-height: 100vh;
