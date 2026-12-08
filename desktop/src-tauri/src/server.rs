@@ -82,6 +82,34 @@ fn now_ts() -> i64 {
 }
 
 pub fn detect_lan_ip() -> String {
+    // Prefer real Wi-Fi / Ethernet interface over VPN tunnels (proton0, tun*, wg*)
+    #[cfg(target_os = "linux")]
+    if let Ok(out) = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut fallback: Option<String> = None;
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 4 { continue; }
+            let iface = parts[1].to_lowercase();
+            let ip = parts[3].split('/').next().unwrap_or("").to_string();
+            if ip.is_empty() || ip.starts_with("127.") { continue; }
+            if iface.starts_with("proton") || iface.starts_with("tun") || iface.starts_with("wg") || iface.starts_with("docker") || iface.starts_with("podman") || iface.starts_with("tailscale") {
+                continue;
+            }
+            if iface.starts_with("wl") || iface.starts_with("en") || iface.starts_with("eth") {
+                return ip;
+            }
+            if fallback.is_none() {
+                fallback = Some(ip);
+            }
+        }
+        if let Some(ip) = fallback {
+            return ip;
+        }
+    }
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("8.8.8.8:80").is_ok() {
             if let Ok(addr) = sock.local_addr() {
