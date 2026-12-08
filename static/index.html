@@ -325,6 +325,12 @@
           <button type="button" id="switch-mode-btn">Add / Connect Another Household</button>
         </div>
 
+        <div id="danger-panel" class="panel hidden" style="border-color:rgba(239,68,68,0.35)">
+          <h2 style="color:var(--red)">Delete Server</h2>
+          <p class="sub">Permanently erase this household, all inventory items, members, and invite links from this server.</p>
+          <button type="button" id="delete-server-btn" class="danger">Delete Server</button>
+        </div>
+
         <div class="panel">
           <h2>Recent Activity</h2>
           <div id="activity-list" style="font-size:13.5px;color:var(--muted)"></div>
@@ -395,6 +401,18 @@
           </div>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- DELETE SERVER CONFIRM MODAL -->
+  <div id="delete-server-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <h2 style="color:var(--red)">Delete Server?</h2>
+      <p id="delete-server-sub" class="sub" style="margin-bottom:16px">Are you sure? This will permanently erase this household, all items, members, and invite links. This action is irreversible.</p>
+      <div style="display:flex;gap:10px">
+        <button type="button" id="delete-server-cancel" style="flex:1">Cancel</button>
+        <button type="button" id="delete-server-confirm" class="danger" style="flex:1">Yes, Delete Forever</button>
+      </div>
     </div>
   </div>
 

@@ -368,6 +368,19 @@
   let reconnectTimer = null;
   let heartbeatTimer = null;
   let flushingQueue = false;
+  let inFlightMutations = 0;
+  let lastLocalMutAt = 0;
+  let quietSyncTimer = null;
+
+  function scheduleQuietSync() {
+    if (quietSyncTimer) clearTimeout(quietSyncTimer);
+    quietSyncTimer = setTimeout(() => {
+      quietSyncTimer = null;
+      if (!flushingQueue && inFlightMutations === 0 && connStatus === "online") {
+        refreshItems().catch(() => {});
+      }
+    }, 650);
+  }
 
   function activeStorageKey() {
     if (state.mode === "host") return "host:local";
@@ -851,6 +864,8 @@
       const preSnap = touchedId ? state.items.find((x) => x.id === touchedId) : null;
       const preSnapCopy = preSnap ? { ...preSnap } : null;
       const optRes = applyLocalOptimistic(path, opts, false);
+      inFlightMutations++;
+      lastLocalMutAt = Date.now();
       const ctrl = new AbortController();
       const tid = setTimeout(() => ctrl.abort(), 1200);
       fetch(url, {
@@ -902,6 +917,10 @@
             saveOfflineQueue(q);
             setConnStatus("off");
           }
+        })
+        .finally(() => {
+          inFlightMutations = Math.max(0, inFlightMutations - 1);
+          if (inFlightMutations === 0 && connStatus === "online") scheduleQuietSync();
         });
       return optRes;
     }
@@ -1188,6 +1207,9 @@
     if ($("#side-hh-name")) $("#side-hh-name").textContent = state.householdName;
     if ($("#side-user-label")) $("#side-user-label").textContent = uTxt;
     $("#admin-panel").classList.toggle("hidden", state.mode === "local" || state.user.role !== "admin");
+    if ($("#danger-panel")) {
+      $("#danger-panel").classList.toggle("hidden", state.mode === "local" || state.user.role !== "admin");
+    }
     $("#connection-panel").classList.toggle("hidden", !isNative);
     $("#logout-btn").classList.toggle("hidden", state.mode === "local");
     if (isNative) {
@@ -1232,7 +1254,13 @@
     es.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data);
-        if (msg.event === "items_updated" && !flushingQueue) refreshItems();
+        if (msg.event === "items_updated" && !flushingQueue) {
+          if (inFlightMutations > 0 || Date.now() - lastLocalMutAt < 650) {
+            scheduleQuietSync();
+          } else {
+            refreshItems();
+          }
+        }
         if (msg.event === "member_updated") refreshMembers();
       } catch {}
     };
@@ -1843,6 +1871,40 @@
     });
   }
 
+  if ($("#delete-server-btn")) {
+    $("#delete-server-btn").onclick = () => {
+      $("#delete-server-sub").textContent = `Are you sure you want to delete "${state.householdName}"? This will permanently erase all items, members, and invite links on this server. This action is irreversible.`;
+      $("#delete-server-modal").classList.remove("hidden");
+    };
+    $("#delete-server-cancel").onclick = () => $("#delete-server-modal").classList.add("hidden");
+    $("#delete-server-confirm").onclick = async () => {
+      try {
+        await api("/api/server/reset", { method: "POST" });
+        $("#delete-server-modal").classList.add("hidden");
+        const curKey = profileKey(state.mode, state.mode === "host" ? "local-host" : state.serverUrl);
+        saveProfiles(loadProfiles().filter((p) => p.key !== curKey));
+        saveCachedItems([]);
+        saveOfflineQueue([]);
+        saveBaseSnapshots({});
+        if (state.sse) { state.sse.close(); state.sse = null; }
+        stopHeartbeat();
+        stopReconnectLoop();
+        state.token = "";
+        localStorage.removeItem("pantry_token");
+        if (isNative && state.mode !== "host") {
+          state.mode = "";
+          state.serverUrl = "";
+          localStorage.removeItem("pantry_mode");
+          localStorage.removeItem("pantry_server_url");
+        }
+        toast("Server deleted");
+        await boot();
+      } catch (err) {
+        toast(err.message || "Could not delete server");
+      }
+    };
+  }
+
   // ---------- Event Listeners ----------
   if ($("#host-computer-btn")) {
     $("#host-computer-btn").addEventListener("click", async () => {
@@ -2143,6 +2205,15 @@
   let holdStartX = 0;
   let holdStartY = 0;
   let suppressNextClick = false;
+  let suppressTimer = null;
+  function armSuppressClick() {
+    suppressNextClick = true;
+    if (suppressTimer) clearTimeout(suppressTimer);
+    suppressTimer = setTimeout(() => {
+      suppressNextClick = false;
+      suppressTimer = null;
+    }, 120);
+  }
   let dragCard = null;
   let dragMoved = false;
   let dragOriginY = 0;
@@ -2240,7 +2311,7 @@
     }, 165);
 
     if (!moved) return;
-    suppressNextClick = true;
+    armSuppressClick();
 
     const orderedIds = Array.from(invListEl.querySelectorAll(".inv-card")).map((c) => Number(c.dataset.id));
     const byId = new Map(state.items.map((i) => [i.id, i]));
@@ -2286,7 +2357,7 @@
 
     holdTimer = setTimeout(() => {
       holdTimer = null;
-      suppressNextClick = true;
+      armSuppressClick();
       state.selectMode = true;
       state.selectedIds.add(id);
       if (navigator.vibrate) navigator.vibrate(25);
@@ -2426,7 +2497,7 @@
       }, 165);
 
       if (!moved) return;
-      suppressNextClick = true;
+      armSuppressClick();
 
       const sectionIds = Array.from(containerEl.querySelectorAll(".shop-card")).map((c) => Number(c.dataset.id));
       const sectionSet = new Set(sectionIds);
@@ -2468,7 +2539,7 @@
       }
       sHoldTimer = setTimeout(() => {
         sHoldTimer = null;
-        suppressNextClick = true;
+        armSuppressClick();
         state.shopSelectMode = true;
         state.shopSelectedIds.add(id);
         if (navigator.vibrate) navigator.vibrate(25);
@@ -2566,7 +2637,7 @@
     swCard = null; swWrap = null; swActive = false; swDx = 0;
     if (!active) return;
 
-    suppressNextClick = true;
+    armSuppressClick();
     const threshold = Math.min(130, card.offsetWidth * 0.36);
     if (dx < -threshold) {
       const id = Number(wrap.dataset.id);
@@ -2772,7 +2843,7 @@
         await api(`/api/items/${id}`, { method: "DELETE" });
         toast(`Deleted ${item.name}`);
       }
-      await refreshItems();
+      if (state.mode === "local") await refreshItems();
     } catch (err) {
       toast(err.message);
     }

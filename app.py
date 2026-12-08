@@ -695,6 +695,18 @@ async def delete_invite(code: str, user: dict = Depends(require_admin)):
     return {"deleted": True}
 
 
+@app.post("/api/server/reset")
+async def reset_server(user: dict = Depends(require_admin)):
+    with get_db() as conn:
+        conn.execute("DELETE FROM items")
+        conn.execute("DELETE FROM invites")
+        conn.execute("DELETE FROM sessions")
+        conn.execute("DELETE FROM activity")
+        conn.execute("DELETE FROM users")
+        conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('household_name', 'My Household')")
+    return {"reset": True}
+
+
 # ---------- Items & Inventory ----------
 
 @app.get("/api/items")

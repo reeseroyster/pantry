@@ -747,6 +747,23 @@ async fn delete_invite(
     Ok(Json(json!({ "deleted": true })))
 }
 
+async fn reset_server(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _g = st.db_lock.lock().unwrap();
+    let conn = open_db(&st.db_path)?;
+    let admin = auth_user(&conn, extract_token(&headers, &q))?;
+    if admin.role != "admin" {
+        return Err(err(StatusCode::FORBIDDEN, "Admin access required"));
+    }
+    let _ = conn.execute_batch(
+        "DELETE FROM items; DELETE FROM invites; DELETE FROM sessions; DELETE FROM activity; DELETE FROM users; INSERT OR REPLACE INTO settings(key, value) VALUES ('household_name', 'My Household');"
+    );
+    Ok(Json(json!({ "reset": true })))
+}
+
 async fn list_items(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1204,6 +1221,7 @@ pub async fn run_server(db_path: PathBuf, static_dir: PathBuf, port: u16) -> Res
         .route("/api/members/:id", delete(delete_member))
         .route("/api/invites", post(create_invite))
         .route("/api/invites/:code", delete(delete_invite))
+        .route("/api/server/reset", post(reset_server))
         .route("/api/items", get(list_items).post(create_item))
         .route("/api/items/reorder", post(reorder_items))
         .route("/api/items/:id", patch(update_item).delete(delete_item))
