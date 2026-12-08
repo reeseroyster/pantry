@@ -1035,18 +1035,18 @@
       list
         .map((p) => {
           const isActive = p.key === activeKey && !$("#app-view").classList.contains("hidden");
+          const canTap = !isActive || includeActive;
           const sub = p.mode === "host"
             ? `Hosted on this device${p.lanUrl ? " · " + p.lanUrl : ""}`
             : p.mode === "local"
             ? "Offline local storage"
             : p.serverUrl;
           return `
-            <div class="invite-box" style="margin-bottom:8px;align-items:center;gap:8px;${isActive ? "border-color:var(--accent);background:#122724;" : ""}">
+            <div class="invite-box" ${canTap ? `data-switch-profile="${esc(p.key)}"` : ""} style="margin-bottom:8px;align-items:center;gap:8px;cursor:${canTap ? "pointer" : "default"};${isActive ? "border-color:var(--accent);background:#122724;" : ""}">
               <div style="flex:1;min-width:0;overflow:hidden">
                 <div style="font-weight:600;color:var(--text);font-size:14px">${esc(p.name)}${isActive ? ' <span class="badge">Active</span>' : ""}</div>
                 <div style="font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(sub)}</div>
               </div>
-              ${!isActive || includeActive ? `<button type="button" class="small primary" data-switch-profile="${esc(p.key)}">Open</button>` : ""}
               <button type="button" class="small danger" data-remove-profile="${esc(p.key)}" title="Remove saved household">✕</button>
             </div>
           `;
@@ -1066,11 +1066,17 @@
       connList.innerHTML = buildRows(true);
     }
 
-    document.querySelectorAll("[data-switch-profile]").forEach((btn) => {
-      btn.onclick = () => switchToProfile(btn.dataset.switchProfile);
+    document.querySelectorAll("[data-switch-profile]").forEach((row) => {
+      row.onclick = (e) => {
+        if (e.target.closest("[data-remove-profile]")) return;
+        switchToProfile(row.dataset.switchProfile);
+      };
     });
     document.querySelectorAll("[data-remove-profile]").forEach((btn) => {
-      btn.onclick = () => removeProfile(btn.dataset.removeProfile);
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        removeProfile(btn.dataset.removeProfile);
+      };
     });
   }
 
