@@ -24,15 +24,24 @@
       <p id="auth-sub" class="auth-sub">Household inventory &amp; shopping list</p>
       <div id="auth-error" class="error-msg hidden"></div>
 
-      <!-- Native mobile: Connect to Server or Local On-Device Mode -->
+      <!-- Native app: Host on This Computer, Connect to Server, or Local Offline Mode -->
       <div id="connect-form" class="hidden">
+        <div id="connect-saved-wrap" class="hidden" style="margin-bottom:16px">
+          <div style="font-size:12px;color:var(--muted);margin-bottom:6px;text-transform:uppercase;letter-spacing:0.04em">Saved Households</div>
+          <div id="connect-saved-list"></div>
+          <div style="text-align:center;margin:12px 0;color:var(--muted);font-size:13px">or add a new one</div>
+        </div>
+        <div id="host-computer-wrap" class="hidden" style="margin-bottom:14px">
+          <button type="button" id="host-computer-btn" class="primary" style="width:100%">Host on This Computer</button>
+          <div style="text-align:center;margin:12px 0;color:var(--muted);font-size:13px">or connect to an existing server</div>
+        </div>
         <div class="form-group">
           <label for="server-url">Server URL</label>
           <input id="server-url" type="url" placeholder="https://your-server.example.com" />
         </div>
         <button type="button" id="connect-server-btn" class="primary" style="width:100%">Connect to Server</button>
-        <div style="text-align:center;margin:14px 0;color:var(--muted);font-size:13px">or</div>
-        <button type="button" id="use-local-btn" style="width:100%">Use On This Phone Only (Offline)</button>
+        <div id="offline-divider" style="text-align:center;margin:14px 0;color:var(--muted);font-size:13px">or</div>
+        <button type="button" id="use-local-btn" style="width:100%">Use Locally (Offline)</button>
       </div>
 
       <!-- First-run setup -->
@@ -92,7 +101,29 @@
   </div>
 
   <!-- MAIN APP -->
-  <div id="app-view" class="hidden">
+  <div id="app-view" class="app-shell hidden">
+    <!-- DESKTOP LEFT SIDEBAR -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <img src="/static/icon.svg" alt="" />
+        <div>
+          <span id="side-hh-name">Pantry</span>
+          <span class="brand-sub"><span id="side-live-dot" class="live-dot"></span><span id="side-user-label"></span></span>
+        </div>
+      </div>
+      <nav class="side-nav">
+        <button class="side-btn active" data-tab="inventory">📦 Inventory</button>
+        <button class="side-btn" data-tab="shopping">🛒 Shopping <span id="side-shop-badge" class="badge empty">0</span></button>
+        <button class="side-btn" data-tab="scan">📷 Scan</button>
+        <button class="side-btn" data-tab="family">👥 Family</button>
+      </nav>
+      <div class="sidebar-foot">
+        <button id="side-add-btn" type="button" class="primary" style="width:100%">+ New Item</button>
+        <div class="kbd-hint"><kbd>/</kbd> Search &nbsp;•&nbsp; <kbd>N</kbd> New</div>
+      </div>
+    </aside>
+
+    <div class="app-body">
     <header class="topbar">
       <div class="topbar-inner">
         <div class="brand">
@@ -114,6 +145,8 @@
     <main class="main">
       <!-- INVENTORY TAB -->
       <section id="tab-inventory">
+        <div class="inv-workspace">
+        <div class="inv-main-col">
         <div id="select-bar" class="select-bar hidden">
           <strong id="select-count">0 selected</strong>
           <div class="select-actions">
@@ -124,10 +157,28 @@
         </div>
         <div class="toolbar">
           <input id="inv-search" type="search" placeholder="Search groceries, toiletries, barcodes..." />
+          <button type="button" id="desk-inv-select-btn" class="desk-only">Select</button>
           <button id="add-item-btn" class="primary">+ Add Item</button>
         </div>
-        <div id="inv-chips" class="chips"></div>
+        <div class="filter-sort-wrap">
+          <div class="filter-sort-bar">
+            <button type="button" id="inv-filter-btn" class="fs-btn">Filter</button>
+            <button type="button" id="inv-sort-btn" class="fs-btn">Sort</button>
+            <button type="button" id="inv-clear-btn" class="ghost small hidden">Clear</button>
+          </div>
+          <div id="inv-filter-pop" class="filter-pop hidden"></div>
+          <div id="inv-sort-pop" class="filter-pop hidden"></div>
+        </div>
         <div id="inv-list" class="item-list"></div>
+        </div>
+        <aside id="desk-shop-aside" class="desk-shop-aside">
+          <div class="aside-head">
+            <strong>Shopping List</strong>
+            <button type="button" class="ghost small" data-tab="shopping">Open →</button>
+          </div>
+          <div id="aside-shop-list" class="aside-shop-list"></div>
+        </aside>
+        </div>
       </section>
 
       <!-- SHOPPING TAB -->
@@ -142,9 +193,18 @@
         </div>
         <div class="toolbar">
           <input id="shop-search" type="search" placeholder="Search shopping list..." />
+          <button type="button" id="desk-shop-select-btn" class="desk-only">Select</button>
           <button type="button" id="shop-add-item-btn" class="primary">+ Add Item</button>
         </div>
-        <div id="shop-chips" class="chips"></div>
+        <div class="filter-sort-wrap">
+          <div class="filter-sort-bar">
+            <button type="button" id="shop-filter-btn" class="fs-btn">Filter</button>
+            <button type="button" id="shop-sort-btn" class="fs-btn">Sort</button>
+            <button type="button" id="shop-clear-btn" class="ghost small hidden">Clear</button>
+          </div>
+          <div id="shop-filter-pop" class="filter-pop hidden"></div>
+          <div id="shop-sort-pop" class="filter-pop hidden"></div>
+        </div>
         <div id="shop-out-head" class="section-head hidden"><span style="color:var(--red)">Out of Stock</span><span id="shop-out-count"></span></div>
         <div id="shop-out" class="item-list"></div>
         <div id="shop-low-head" class="section-head hidden"><span style="color:var(--amber)">Running Low</span><span id="shop-low-count"></span></div>
@@ -170,7 +230,7 @@
         <!-- Barcode sub-panel -->
         <div id="scan-barcode-panel" class="panel">
           <h2>Scan Barcode</h2>
-          <p class="sub">Point your phone camera at any UPC/EAN barcode. Unknown items can be saved in one tap.</p>
+          <p class="sub">Use a camera or USB/Bluetooth barcode scanner, or enter a barcode below. Unknown items save in one tap.</p>
           <div class="seg">
             <button class="mode-btn active" data-mode="cart">Add to Cart</button>
             <button class="mode-btn" data-mode="restock">Restock (+1)</button>
@@ -230,7 +290,7 @@
 
         <div id="admin-panel" class="panel hidden">
           <h2>Invite Family Member</h2>
-          <p class="sub">Generate a 7-day invite code they can use on their phone, or create their login right here.</p>
+          <p class="sub">Generate a 7-day invite code for another household member, or create their login right here.</p>
           <button id="gen-invite-btn" class="primary">Generate Invite Link</button>
           <div id="invites-list"></div>
 
@@ -252,9 +312,23 @@
         </div>
 
         <div id="connection-panel" class="panel hidden">
-          <h2>Connection</h2>
+          <h2>Households &amp; Connection</h2>
           <p id="connection-desc" class="sub"></p>
-          <button type="button" id="switch-mode-btn">Switch Server / Mode</button>
+          <div id="host-lan-box" class="invite-box hidden" style="margin-bottom:12px">
+            <span id="host-lan-url"></span>
+            <button type="button" class="small" id="copy-lan-btn">Copy URL</button>
+          </div>
+          <div id="saved-households-wrap" class="hidden" style="margin-bottom:14px">
+            <div style="font-size:12px;color:var(--muted);margin-bottom:6px;text-transform:uppercase;letter-spacing:0.04em">Switch Household</div>
+            <div id="saved-households-list"></div>
+          </div>
+          <button type="button" id="switch-mode-btn">Add / Connect Another Household</button>
+        </div>
+
+        <div id="danger-panel" class="panel hidden" style="border-color:rgba(239,68,68,0.35)">
+          <h2 style="color:var(--red)">Delete Server</h2>
+          <p class="sub">Permanently erase this household, all inventory items, members, and invite links from this server.</p>
+          <button type="button" id="delete-server-btn" class="danger">Delete Server</button>
         </div>
 
         <div class="panel">
@@ -275,6 +349,7 @@
       <button data-tab="scan"><span class="m-icon">📷</span>Scan</button>
       <button data-tab="family"><span class="m-icon">👥</span>Family</button>
     </nav>
+    </div>
   </div>
 
   <!-- ADD / EDIT ITEM MODAL -->
@@ -326,6 +401,31 @@
           </div>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- DELETE SERVER CONFIRM MODAL -->
+  <div id="delete-server-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <h2 style="color:var(--red)">Delete Server?</h2>
+      <p id="delete-server-sub" class="sub" style="margin-bottom:16px">Are you sure? This will permanently erase this household, all items, members, and invite links. This action is irreversible.</p>
+      <div style="display:flex;gap:10px">
+        <button type="button" id="delete-server-cancel" style="flex:1">Cancel</button>
+        <button type="button" id="delete-server-confirm" class="danger" style="flex:1">Yes, Delete Forever</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- SYNC CONFLICT MODAL -->
+  <div id="conflict-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <h2 id="conflict-title">Sync Conflict</h2>
+      <p id="conflict-sub" class="sub" style="margin-bottom:14px"></p>
+      <div id="conflict-cards" style="display:flex;flex-direction:column;gap:10px;margin-bottom:16px"></div>
+      <div style="display:flex;gap:10px">
+        <button type="button" id="conflict-keep-server" style="flex:1">Keep Server</button>
+        <button type="button" id="conflict-keep-mine" class="primary" style="flex:1">Keep Mine</button>
+      </div>
     </div>
   </div>
 

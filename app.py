@@ -56,7 +56,7 @@ app = FastAPI(title=APP_NAME, docs_url=None, redoc_url=None, openapi_url=None)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^(https://appassets\.androidplatform\.net|pantry://.*|capacitor://.*|http://localhost(:\d+)?|https://.*)$",
+    allow_origin_regex=r"^(https://appassets\.androidplatform\.net|pantry://.*|tauri://.*|https?://tauri\.localhost|capacitor://.*|http://localhost(:\d+)?|https://.*)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -599,7 +599,7 @@ async def auth_join(body: JoinRequest, request: Request, response: Response) -> 
         except sqlite3.IntegrityError:
             raise HTTPException(status_code=409, detail="Username already taken")
         uid = int(cur.lastrowid)
-        conn.execute("UPDATE invites SET used_by = ? WHERE code = ?", (uid, code))
+        conn.execute("DELETE FROM invites WHERE code = ?", (code,))
         token = create_session(conn, uid)
         log_activity(conn, uname, "join", f"{dname} joined the household")
 
@@ -665,6 +665,7 @@ async def delete_member(member_id: int, admin: dict[str, Any] = Depends(require_
         row = conn.execute("SELECT username FROM users WHERE id = ?", (member_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Member not found")
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (member_id,))
         conn.execute("DELETE FROM users WHERE id = ?", (member_id,))
         log_activity(conn, admin["username"], "member_remove", f"Removed {row['username']}")
     await broadcast("member_updated", {"id": member_id})
@@ -682,6 +683,29 @@ def create_invite(admin: dict[str, Any] = Depends(require_admin)) -> dict[str, A
             (code, admin["id"], expires, now_iso()),
         )
     return {"code": code, "expires_at": expires}
+
+
+@app.delete("/api/invites/{code}")
+async def delete_invite(code: str, user: dict = Depends(require_admin)):
+    with get_db() as conn:
+        res = conn.execute("DELETE FROM invites WHERE code = ?", (code.upper(),))
+        if res.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Invite not found")
+        log_activity(conn, user["username"], "invite_revoke", f"Revoked invite {code.upper()}")
+    await broadcast("member_updated", {})
+    return {"deleted": True}
+
+
+@app.post("/api/server/reset")
+async def reset_server(user: dict = Depends(require_admin)):
+    with get_db() as conn:
+        conn.execute("DELETE FROM items")
+        conn.execute("DELETE FROM invites")
+        conn.execute("DELETE FROM sessions")
+        conn.execute("DELETE FROM activity")
+        conn.execute("DELETE FROM users")
+        conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('household_name', 'My Household')")
+    return {"reset": True}
 
 
 # ---------- Items & Inventory ----------

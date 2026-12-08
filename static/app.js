@@ -10,16 +10,51 @@
     "Fridge", "Freezer", "Pantry", "Kitchen", "Bathroom", "Laundry", "Storage",
   ];
 
+  const isTauriDesktop = Boolean(
+    window.__TAURI_INTERNALS__ ||
+    location.hostname === "tauri.localhost" ||
+    location.protocol === "tauri:"
+  );
+
   const isNative = Boolean(
     window.PANTRY_NATIVE ||
+    isTauriDesktop ||
     location.hostname === "appassets.androidplatform.net" ||
     location.protocol === "pantry:" ||
     location.protocol === "capacitor:"
   );
 
+  const canHostLocally = Boolean(
+    isTauriDesktop ||
+    (window.PantryNative && typeof window.PantryNative.startHostServer === "function")
+  );
+
+  async function startLocalHost() {
+    if (isTauriDesktop) {
+      const invoke = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
+      if (!invoke) throw new Error("Desktop host API unavailable");
+      const info = await invoke("start_host_server");
+      for (let i = 0; i < 20; i++) {
+        try {
+          const r = await fetch(`${info.local_url}/api/health`);
+          if (r.ok) break;
+        } catch {}
+        await new Promise((res) => setTimeout(res, 120));
+      }
+      return info;
+    }
+    if (window.PantryNative && typeof window.PantryNative.startHostServer === "function") {
+      const info = JSON.parse(window.PantryNative.startHostServer());
+      if (!info.ok) throw new Error("Could not start local host server");
+      return info;
+    }
+    throw new Error("Local host API unavailable");
+  }
+
   const state = {
-    mode: isNative ? (localStorage.getItem("pantry_mode") || "") : "server", // "" | "server" | "local"
+    mode: isNative ? (localStorage.getItem("pantry_mode") || "") : "server", // "" | "server" | "host" | "local"
     serverUrl: isNative ? (localStorage.getItem("pantry_server_url") || "").replace(/\/+$/, "") : "",
+    lanUrl: isNative ? (localStorage.getItem("pantry_lan_url") || "").replace(/\/+$/, "") : "",
     token: isNative ? (localStorage.getItem("pantry_token") || "") : "",
     user: null,
     householdName: "Pantry",
@@ -30,7 +65,9 @@
     members: [],
     invites: [],
     tab: "inventory",
-    filter: "all",
+    invStatuses: new Set(),
+    invCats: new Set(),
+    invSort: "manual",
     search: "",
     scanMode: "cart",
     scanner: null,
@@ -40,7 +77,9 @@
     sse: null,
     selectMode: false,
     selectedIds: new Set(),
-    shopFilter: "all",
+    shopStatuses: new Set(),
+    shopCats: new Set(),
+    shopSort: "manual",
     shopSearch: "",
     shopSelectMode: false,
     shopSelectedIds: new Set(),
@@ -131,7 +170,7 @@
     }
     if (path === "/api/members" && method === "GET") {
       return Promise.resolve({
-        members: [{ id: 1, username: "this-phone", display_name: "This Phone (Offline)", role: "admin" }],
+        members: [{ id: 1, username: "local", display_name: "This Device (Offline)", role: "admin" }],
         invites: [],
       });
     }
@@ -324,27 +363,619 @@
     return Promise.resolve({});
   }
 
+  // ---------- Offline Cache, Status Dot & Sync Queue ----------
+  let connStatus = "online"; // "online" | "off" | "syncing"
+  let reconnectTimer = null;
+  let heartbeatTimer = null;
+  let flushingQueue = false;
+  let inFlightMutations = 0;
+  let lastLocalMutAt = 0;
+  let quietSyncTimer = null;
+
+  function scheduleQuietSync() {
+    if (quietSyncTimer) clearTimeout(quietSyncTimer);
+    quietSyncTimer = setTimeout(() => {
+      quietSyncTimer = null;
+      if (!flushingQueue && inFlightMutations === 0 && connStatus === "online") {
+        refreshItems().catch(() => {});
+      }
+    }, 650);
+  }
+
+  function activeStorageKey() {
+    if (state.mode === "host") return "host:local";
+    return `server:${(state.serverUrl || location.origin).replace(/\/+$/, "").toLowerCase()}`;
+  }
+  function loadCachedItems() {
+    try { return JSON.parse(localStorage.getItem(`pantry_cache_${activeStorageKey()}`) || "[]"); }
+    catch { return []; }
+  }
+  function saveCachedItems(items) {
+    try { localStorage.setItem(`pantry_cache_${activeStorageKey()}`, JSON.stringify(items || [])); }
+    catch {}
+  }
+  function loadOfflineQueue() {
+    try { return JSON.parse(localStorage.getItem(`pantry_queue_${activeStorageKey()}`) || "[]"); }
+    catch { return []; }
+  }
+  function saveOfflineQueue(q) {
+    try { localStorage.setItem(`pantry_queue_${activeStorageKey()}`, JSON.stringify(q || [])); }
+    catch {}
+  }
+  function loadBaseSnapshots() {
+    try { return JSON.parse(localStorage.getItem(`pantry_base_${activeStorageKey()}`) || "{}"); }
+    catch { return {}; }
+  }
+  function saveBaseSnapshots(map) {
+    try { localStorage.setItem(`pantry_base_${activeStorageKey()}`, JSON.stringify(map || {})); }
+    catch {}
+  }
+
+  function itemStateEquals(a, b) {
+    if (!a || !b) return false;
+    return (
+      a.name === b.name &&
+      a.category === b.category &&
+      a.quantity === b.quantity &&
+      a.min_quantity === b.min_quantity &&
+      a.unit === b.unit &&
+      (a.barcode || "") === (b.barcode || "") &&
+      Boolean(a.manual_list) === Boolean(b.manual_list) &&
+      Boolean(a.running_low) === Boolean(b.running_low) &&
+      (a.need_qty || 0) === (b.need_qty || 0) &&
+      Boolean(a.in_cart) === Boolean(b.in_cart) &&
+      (a.cart_qty || 0) === (b.cart_qty || 0) &&
+      (a.notes || "") === (b.notes || "")
+    );
+  }
+
+  function setConnStatus(status) {
+    connStatus = status;
+    const dots = [$("#live-dot"), $("#side-live-dot")].filter(Boolean);
+    dots.forEach((d) => {
+      d.classList.remove("off", "syncing");
+      if (status === "off") d.classList.add("off");
+      else if (status === "syncing") d.classList.add("syncing");
+    });
+    const qLen = loadOfflineQueue().length;
+    if (state.user) {
+      const base = `${state.user.display_name || state.user.username} (${state.user.role})`;
+      const suffix = status === "off"
+        ? (qLen > 0 ? ` · offline (${qLen} queued)` : " · offline")
+        : status === "syncing"
+        ? " · syncing..."
+        : "";
+      if ($("#user-label")) $("#user-label").textContent = base + suffix;
+      if ($("#side-user-label")) $("#side-user-label").textContent = base + suffix;
+    }
+    if (status === "off") { stopHeartbeat(); startReconnectLoop(); }
+    else if (status === "online") { stopReconnectLoop(); startHeartbeat(); }
+  }
+
+  function startHeartbeat() {
+    if (heartbeatTimer || state.mode === "local") return;
+    const isRemoteHttps = (state.serverUrl || location.origin).startsWith("https://");
+    const intervalMs = isRemoteHttps ? 8000 : 3000;
+    heartbeatTimer = setInterval(async () => {
+      if (state.mode === "local" || connStatus !== "online") { stopHeartbeat(); return; }
+      try {
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 1800);
+        const r = await fetch(`${state.serverUrl || ""}/api/health`, { signal: ctrl.signal });
+        clearTimeout(tid);
+        if (!r.ok) setConnStatus("off");
+      } catch {
+        setConnStatus("off");
+      }
+    }, intervalMs);
+  }
+
+  function stopHeartbeat() {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  }
+
+  function startReconnectLoop() {
+    if (reconnectTimer || state.mode === "local") return;
+    reconnectTimer = setInterval(async () => {
+      if (state.mode === "local") { stopReconnectLoop(); return; }
+      try {
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 1500);
+        const r = await fetch(`${state.serverUrl || ""}/api/health`, { signal: ctrl.signal });
+        clearTimeout(tid);
+        if (r.ok) {
+          stopReconnectLoop();
+          await flushOfflineQueue();
+          connectSSE();
+        }
+      } catch {}
+    }, 3000);
+  }
+
+  function stopReconnectLoop() {
+    if (reconnectTimer) {
+      clearInterval(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+
+  function recomputeItemFields(it) {
+    const qty = Math.max(0, Number(it.quantity || 0));
+    const minQ = Math.max(0, Number(it.min_quantity || 0));
+    const manual = Boolean(it.manual_list);
+    const rLow = Boolean(it.running_low);
+    const customNeed = Math.max(0, Number(it.need_qty || 0));
+    const shortage = Math.max(0, minQ - qty);
+    const isOut = qty === 0 && (minQ > 0 || manual);
+    const isRunningLow = qty > 0 && (rLow || shortage > 0);
+    const onList = isOut || isRunningLow || manual;
+    const defaultNeed = shortage > 0 ? shortage : (rLow || manual ? 1 : 0);
+    const needed = onList && customNeed > 0 ? customNeed : defaultNeed;
+    return { ...it, quantity: qty, min_quantity: minQ, manual_list: manual, running_low: rLow, need_qty: customNeed, on_list: onList, is_out: isOut, low_stock: isRunningLow, needed };
+  }
+
+  function applyLocalOptimistic(path, opts, enqueue) {
+    const method = (opts.method || "GET").toUpperCase();
+    const body = opts.body && !(opts.body instanceof FormData) ? opts.body : {};
+    let queue = enqueue ? loadOfflineQueue() : null;
+    const baseSnaps = enqueue ? loadBaseSnapshots() : null;
+    let items = state.items.slice();
+    let result = { ok: true, offline: enqueue };
+
+    const compactItemOp = (id, updatedItem, summary) => {
+      if (!enqueue) return;
+      // Remove any previous queued op for this same item
+      queue = queue.filter((op) => op.itemId !== id);
+      const base = baseSnaps[String(id)];
+      // If item returned to its original synced state, cancel it out completely!
+      if (base && updatedItem && itemStateEquals(base, updatedItem)) {
+        delete baseSnaps[String(id)];
+        return;
+      }
+      if (id < 0 && !updatedItem) {
+        // Deleted an offline-created item -> remove its POST create op completely!
+        queue = queue.filter((op) => op.tempId !== id);
+        return;
+      }
+      if (id < 0 && updatedItem) {
+        // Update the offline-created item's POST payload in place
+        const postOp = queue.find((op) => op.tempId === id);
+        if (postOp) {
+          postOp.body = {
+            name: updatedItem.name, category: updatedItem.category, location: updatedItem.location,
+            quantity: updatedItem.quantity, min_quantity: updatedItem.min_quantity, unit: updatedItem.unit,
+            barcode: updatedItem.barcode, manual_list: updatedItem.manual_list, notes: updatedItem.notes,
+          };
+        }
+        return;
+      }
+      const meta = {
+        itemId: id,
+        itemName: (updatedItem || base || {}).name || "Item",
+        baseUpdatedAt: (base || {}).updated_at || "",
+        byUser: state.user?.username || "you",
+        summary,
+      };
+      if (!updatedItem) {
+        queue.push({ path: `/api/items/${id}`, method: "DELETE", body: {}, ...meta });
+      } else {
+        // Store a single clean PATCH with the net final state of the item
+        queue.push({
+          path: `/api/items/${id}`,
+          method: "PATCH",
+          body: {
+            name: updatedItem.name,
+            category: updatedItem.category,
+            quantity: updatedItem.quantity,
+            min_quantity: updatedItem.min_quantity,
+            unit: updatedItem.unit,
+            barcode: updatedItem.barcode || "",
+            manual_list: Boolean(updatedItem.manual_list),
+            running_low: Boolean(updatedItem.running_low),
+            need_qty: updatedItem.need_qty || 0,
+            in_cart: Boolean(updatedItem.in_cart),
+            cart_qty: updatedItem.cart_qty || 0,
+            notes: updatedItem.notes || "",
+          },
+          ...meta,
+        });
+      }
+    };
+
+    if (path === "/api/items" && method === "POST") {
+      const tempId = -Date.now();
+      const created = recomputeItemFields({
+        id: tempId,
+        name: (body.name || "").trim(),
+        category: body.category || "Groceries",
+        location: body.location || "Pantry",
+        quantity: body.quantity ?? 1,
+        min_quantity: body.min_quantity ?? 1,
+        unit: body.unit || "",
+        barcode: body.barcode || "",
+        manual_list: Boolean(body.manual_list),
+        running_low: false,
+        need_qty: 0,
+        in_cart: false,
+        cart_qty: 0,
+        notes: body.notes || "",
+        sort_order: items.length,
+        updated_by: state.user?.username || "",
+        updated_at: new Date().toISOString(),
+        created_at: new Date().toISOString(),
+      });
+      items.push(created);
+      if (enqueue) queue.push({ path, method, body, tempId });
+      result = { item: created, offline: enqueue };
+    } else if (path === "/api/items/reorder" && method === "POST") {
+      const ids = body.ids || [];
+      const orderMap = new Map(ids.map((id, i) => [id, i]));
+      items = items.map((it) => orderMap.has(it.id) ? { ...it, sort_order: orderMap.get(it.id) } : it);
+      items.sort((a, b) => (a.sort_order - b.sort_order) || a.name.localeCompare(b.name));
+      if (enqueue) {
+        queue = queue.filter((op) => op.path !== "/api/items/reorder");
+        queue.push({ path, method, body });
+      }
+    } else if (path === "/api/shopping/checkout" && method === "POST") {
+      let restocked = 0;
+      items = items.map((it) => {
+        if (!it.in_cart) return it;
+        restocked++;
+        return recomputeItemFields({ ...it, quantity: it.quantity + Math.max(1, it.cart_qty || 1), manual_list: false, running_low: false, need_qty: 0, in_cart: false, cart_qty: 0 });
+      });
+      if (enqueue) queue.push({ path, method, body });
+      result = { restocked_count: restocked, offline: enqueue };
+    } else if (path === "/api/receipt/commit" && method === "POST") {
+      const entries = body.entries || [];
+      entries.forEach((e) => {
+        const qty = Math.max(1, Number(e.quantity || 1));
+        const idx = items.findIndex((it) => (e.matched_item_id && it.id === e.matched_item_id) || (e.barcode && it.barcode === e.barcode) || it.name.toLowerCase() === (e.name || "").trim().toLowerCase());
+        if (idx >= 0) {
+          items[idx] = recomputeItemFields({ ...items[idx], quantity: items[idx].quantity + qty, barcode: items[idx].barcode || e.barcode || "", manual_list: false, running_low: false, need_qty: 0, in_cart: false, cart_qty: 0 });
+        } else {
+          items.push(recomputeItemFields({ id: -Date.now() - Math.floor(Math.random() * 1000), name: (e.name || "Item").trim(), category: "Groceries", location: "Pantry", quantity: qty, min_quantity: 1, unit: "", barcode: e.barcode || "", manual_list: false, running_low: false, need_qty: 0, in_cart: false, cart_qty: 0, notes: "", sort_order: items.length }));
+        }
+      });
+      if (enqueue) queue.push({ path, method, body });
+      result = { applied_count: entries.length, offline: enqueue };
+    } else {
+      const m = path.match(/^\/api\/items\/(-?\d+)(?:\/([a-z-]+))?$/);
+      if (m) {
+        const id = Number(m[1]);
+        const sub = m[2] || "";
+        const idx = items.findIndex((x) => x.id === id);
+        if (idx >= 0) {
+          if (enqueue && id > 0 && !baseSnaps[String(id)]) {
+            baseSnaps[String(id)] = { ...items[idx] };
+          }
+          let it = { ...items[idx] };
+          if (method === "DELETE" && !sub) {
+            items.splice(idx, 1);
+            compactItemOp(id, null, "Deleted item");
+            result = { deleted: true, offline: enqueue };
+          } else if (method === "POST" && sub === "adjust") {
+            const delta = Number(body.delta || 0);
+            const nq = Math.max(0, it.quantity + delta);
+            it.quantity = nq;
+            if (delta > 0) { it.running_low = false; it.need_qty = 0; if (nq >= it.min_quantity) it.manual_list = false; }
+            if (nq === 0) it.running_low = false;
+            items[idx] = recomputeItemFields(it);
+            compactItemOp(id, items[idx], `Set quantity to ${nq}`);
+            result = { item: items[idx], offline: enqueue };
+          } else if (method === "POST" && sub === "mark-out") {
+            it.quantity = 0;
+            it.min_quantity = Math.max(1, it.min_quantity);
+            it.running_low = false;
+            items[idx] = recomputeItemFields(it);
+            compactItemOp(id, items[idx], "Marked Out of Stock (0)");
+            result = { item: items[idx], offline: enqueue };
+          } else if (method === "POST" && sub === "toggle-low") {
+            it.running_low = !it.running_low;
+            items[idx] = recomputeItemFields(it);
+            compactItemOp(id, items[idx], it.running_low ? "Marked Running Low" : "Cleared Running Low");
+            result = { item: items[idx], offline: enqueue };
+          } else if (method === "PATCH" && !sub) {
+            Object.assign(it, body);
+            if ("in_cart" in body && !("cart_qty" in body)) {
+              it.cart_qty = body.in_cart ? Math.max(1, it.needed || 1) : 0;
+            }
+            items[idx] = recomputeItemFields(it);
+            const sum = "quantity" in body ? `Set quantity to ${body.quantity}` : "in_cart" in body ? (body.in_cart ? "Added to cart" : "Removed from cart") : "Updated item details";
+            compactItemOp(id, items[idx], sum);
+            result = { item: items[idx], offline: enqueue };
+          }
+        }
+      }
+    }
+
+    state.items = items;
+    saveCachedItems(items);
+    if (enqueue) {
+      saveOfflineQueue(queue);
+      saveBaseSnapshots(baseSnaps);
+      setConnStatus("off");
+    }
+    renderAll();
+    return result;
+  }
+
+  function applyOfflineMutation(path, opts) {
+    return applyLocalOptimistic(path, opts, true);
+  }
+
+  function promptSyncConflict(op, serverItem) {
+    return new Promise((resolve) => {
+      const modal = $("#conflict-modal");
+      if (!modal) { resolve("mine"); return; }
+      const otherUser = serverItem.updated_by || "another member";
+      const myUser = state.user?.username || op.byUser || "you";
+      $("#conflict-title").textContent = `Conflict: ${serverItem.name || op.itemName}`;
+      $("#conflict-sub").textContent = `@${otherUser} also updated this item while you were offline. Which version should we keep?`;
+      const serverState = serverItem.quantity === 0 ? "Out of stock (0)" : serverItem.low_stock ? `Running low (${serverItem.quantity})` : `In stock (${serverItem.quantity})`;
+      $("#conflict-cards").innerHTML = `
+        <div class="invite-box" style="flex-direction:column;align-items:flex-start;gap:4px">
+          <div style="font-size:12px;color:var(--muted)">Server · updated by <strong style="color:var(--text)">@${esc(otherUser)}</strong></div>
+          <div style="font-size:14px;color:var(--text);font-weight:600">${esc(serverState)}</div>
+        </div>
+        <div class="invite-box" style="flex-direction:column;align-items:flex-start;gap:4px;border-color:var(--accent)">
+          <div style="font-size:12px;color:var(--muted)">Your offline edit · <strong style="color:var(--accent)">@${esc(myUser)}</strong></div>
+          <div style="font-size:14px;color:var(--text);font-weight:600">${esc(op.summary || "Offline change")}</div>
+        </div>
+      `;
+      $("#conflict-keep-server").textContent = `Keep @${otherUser}'s`;
+      $("#conflict-keep-mine").textContent = `Keep Mine`;
+      modal.classList.remove("hidden");
+      const done = (choice) => {
+        modal.classList.add("hidden");
+        resolve(choice);
+      };
+      $("#conflict-keep-server").onclick = () => done("server");
+      $("#conflict-keep-mine").onclick = () => done("mine");
+    });
+  }
+
+  async function flushOfflineQueue() {
+    if (flushingQueue || state.mode === "local") return;
+    const queue = loadOfflineQueue();
+    if (!queue.length) {
+      setConnStatus("online");
+      try { await refreshItems(); } catch {}
+      return;
+    }
+    flushingQueue = true;
+    setConnStatus("syncing");
+    const idMap = new Map();
+    const remaining = [];
+    let synced = 0;
+    try {
+      // Fetch latest server items first so we can detect if another user modified an item while offline
+      const serverMap = new Map();
+      try {
+        const headers = {};
+        if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
+        const r = await fetch((state.serverUrl || "") + "/api/items", {
+          credentials: state.serverUrl ? "omit" : "same-origin",
+          headers,
+        });
+        if (r.ok) {
+          const d = await r.json();
+          (d.items || []).forEach((it) => serverMap.set(it.id, it));
+        }
+      } catch {}
+
+      const skippedIds = new Set();
+      for (let i = 0; i < queue.length; i++) {
+        const op = queue[i];
+        let reqPath = op.path;
+        let reqBody = op.body;
+        // Remap any negative tempId created while offline
+        const m = reqPath.match(/^\/api\/items\/(-\d+)(.*)$/);
+        if (m && idMap.has(Number(m[1]))) {
+          reqPath = `/api/items/${idMap.get(Number(m[1]))}${m[2]}`;
+        }
+        if (reqPath === "/api/items/reorder" && reqBody && Array.isArray(reqBody.ids)) {
+          reqBody = { ids: reqBody.ids.map((x) => idMap.get(x) ?? x).filter((x) => x > 0) };
+        }
+
+        // Check for conflict with another user
+        if (op.itemId && op.itemId > 0) {
+          if (skippedIds.has(op.itemId)) continue;
+          const srv = serverMap.get(op.itemId);
+          if (srv && op.baseUpdatedAt && srv.updated_at && srv.updated_at !== op.baseUpdatedAt && srv.updated_by && srv.updated_by !== (state.user?.username || "")) {
+            const choice = await promptSyncConflict(op, srv);
+            if (choice === "server") {
+              skippedIds.add(op.itemId);
+              continue;
+            }
+            // User chose "mine": update serverMap baseline so subsequent edits by this user on the same item don't re-prompt
+            srv.updated_at = op.baseUpdatedAt;
+          }
+        }
+
+        try {
+          const headers = { "Content-Type": "application/json" };
+          if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
+          const res = await fetch((state.serverUrl || "") + reqPath, {
+            method: op.method,
+            credentials: state.serverUrl ? "omit" : "same-origin",
+            headers,
+            body: reqBody && op.method !== "GET" ? JSON.stringify(reqBody) : undefined,
+          });
+          if (res.ok) {
+            const data = await res.json().catch(() => ({}));
+            if (op.tempId && data.item && data.item.id) {
+              idMap.set(op.tempId, data.item.id);
+            }
+            synced++;
+          } else if (res.status >= 500) {
+            remaining.push(...queue.slice(i));
+            break;
+          }
+          // 4xx (e.g. item already deleted on server) -> drop safely
+        } catch {
+          remaining.push(...queue.slice(i));
+          break;
+        }
+      }
+      saveOfflineQueue(remaining);
+      if (remaining.length === 0) {
+        saveBaseSnapshots({});
+        setConnStatus("online");
+        await refreshItems();
+        if (synced > 0) toast(`Synced ${synced} offline ${synced === 1 ? "change" : "changes"}`);
+      } else {
+        setConnStatus("off");
+      }
+    } finally {
+      flushingQueue = false;
+    }
+  }
+
   async function api(path, opts = {}) {
     if (state.mode === "local") {
       return localApi(path, opts);
     }
+    const method = (opts.method || "GET").toUpperCase();
+    const isOfflineSafeMut = method !== "GET" && (path.startsWith("/api/items") || path.startsWith("/api/shopping") || path.startsWith("/api/receipt"));
+
+    // Instant 0ms offline path when we already know the host is disconnected
+    if (connStatus === "off") {
+      if (method === "GET" && path === "/api/items") {
+        return { items: loadCachedItems(), activity: state.activity || [], offline: true };
+      }
+      if (method === "GET" && path === "/api/members") {
+        return { members: state.members || [], invites: state.invites || [], offline: true };
+      }
+      if (isOfflineSafeMut) {
+        return applyOfflineMutation(path, opts);
+      }
+    }
+
     const headers = opts.body instanceof FormData ? {} : { "Content-Type": "application/json" };
     if (state.token) {
       headers["Authorization"] = `Bearer ${state.token}`;
     }
     const url = (state.serverUrl || "") + path;
-    const res = await fetch(url, {
-      credentials: state.serverUrl ? "omit" : "same-origin",
-      headers,
-      ...opts,
-      body:
-        opts.body && !(opts.body instanceof FormData)
-          ? JSON.stringify(opts.body)
-          : opts.body,
-    });
+    // True 0ms optimistic UI for item/shopping mutations: update UI immediately while network runs
+    if (isOfflineSafeMut && path !== "/api/items" && path !== "/api/receipt/commit") {
+      const mId = path.match(/^\/api\/items\/(-?\d+)/);
+      const touchedId = mId ? Number(mId[1]) : null;
+      const preSnap = touchedId ? state.items.find((x) => x.id === touchedId) : null;
+      const preSnapCopy = preSnap ? { ...preSnap } : null;
+      const optRes = applyLocalOptimistic(path, opts, false);
+      inFlightMutations++;
+      lastLocalMutAt = Date.now();
+      const ctrl = new AbortController();
+      const tid = setTimeout(() => ctrl.abort(), 1200);
+      fetch(url, {
+        credentials: state.serverUrl ? "omit" : "same-origin",
+        headers,
+        signal: ctrl.signal,
+        ...opts,
+        body: opts.body && !(opts.body instanceof FormData) ? JSON.stringify(opts.body) : opts.body,
+      })
+        .then((r) => { clearTimeout(tid); if (!r.ok) throw new Error(`HTTP ${r.status}`); })
+        .catch(() => {
+          clearTimeout(tid);
+          // Network failed: record original preSnapCopy as baseline if not yet stored, then compact current item state
+          if (touchedId && touchedId > 0 && preSnapCopy) {
+            const snaps = loadBaseSnapshots();
+            if (!snaps[String(touchedId)]) {
+              snaps[String(touchedId)] = preSnapCopy;
+              saveBaseSnapshots(snaps);
+            }
+            const curItem = state.items.find((x) => x.id === touchedId) || null;
+            let q = loadOfflineQueue().filter((op) => op.itemId !== touchedId);
+            const base = loadBaseSnapshots()[String(touchedId)];
+            if (base && curItem && itemStateEquals(base, curItem)) {
+              const s2 = loadBaseSnapshots();
+              delete s2[String(touchedId)];
+              saveBaseSnapshots(s2);
+            } else if (!curItem) {
+              q.push({ path: `/api/items/${touchedId}`, method: "DELETE", body: {}, itemId: touchedId, itemName: (base || {}).name || "Item", baseUpdatedAt: (base || {}).updated_at || "", byUser: state.user?.username || "you", summary: "Deleted item" });
+            } else {
+              q.push({
+                path: `/api/items/${touchedId}`,
+                method: "PATCH",
+                body: {
+                  name: curItem.name, category: curItem.category, quantity: curItem.quantity,
+                  min_quantity: curItem.min_quantity, unit: curItem.unit, barcode: curItem.barcode || "",
+                  manual_list: Boolean(curItem.manual_list), running_low: Boolean(curItem.running_low),
+                  need_qty: curItem.need_qty || 0, in_cart: Boolean(curItem.in_cart),
+                  cart_qty: curItem.cart_qty || 0, notes: curItem.notes || "",
+                },
+                itemId: touchedId, itemName: curItem.name, baseUpdatedAt: (base || {}).updated_at || "",
+                byUser: state.user?.username || "you", summary: `Updated (${curItem.quantity} in stock)`,
+              });
+            }
+            saveOfflineQueue(q);
+            setConnStatus("off");
+          } else {
+            const q = loadOfflineQueue();
+            q.push({ path, method, body: opts.body || {} });
+            saveOfflineQueue(q);
+            setConnStatus("off");
+          }
+        })
+        .finally(() => {
+          inFlightMutations = Math.max(0, inFlightMutations - 1);
+          if (inFlightMutations === 0 && connStatus === "online") scheduleQuietSync();
+        });
+      return optRes;
+    }
+
+    let res;
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), isOfflineSafeMut ? 1200 : 5000);
+    try {
+      res = await fetch(url, {
+        credentials: state.serverUrl ? "omit" : "same-origin",
+        headers,
+        signal: ctrl.signal,
+        ...opts,
+        body:
+          opts.body && !(opts.body instanceof FormData)
+            ? JSON.stringify(opts.body)
+            : opts.body,
+      });
+      clearTimeout(tid);
+    } catch (netErr) {
+      clearTimeout(tid);
+      // Network unreachable: serve cached items on GET, or queue mutation optimistically
+      if (method === "GET" && path === "/api/items") {
+        setConnStatus("off");
+        return { items: loadCachedItems(), activity: state.activity || [], offline: true };
+      }
+      if (method === "GET" && path === "/api/members") {
+        setConnStatus("off");
+        return { members: state.members || [], invites: state.invites || [], offline: true };
+      }
+      if (isOfflineSafeMut) {
+        return applyOfflineMutation(path, opts);
+      }
+      setConnStatus("off");
+      throw netErr;
+    }
     const text = await res.text();
     let data = {};
     try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text }; }
+    if (res.status === 401 && state.user && !path.startsWith("/api/auth/")) {
+      // Session revoked or user removed by admin: immediately lock out and clear local session
+      if (state.sse) { state.sse.close(); state.sse = null; }
+      stopHeartbeat();
+      stopReconnectLoop();
+      state.user = null;
+      state.token = "";
+      localStorage.removeItem("pantry_token");
+      saveCachedItems([]);
+      saveOfflineQueue([]);
+      showAuth("login");
+      showAuthError("Your session ended or access was revoked.");
+      throw new Error(data.detail || "Session expired");
+    }
     if (!res.ok) {
       throw new Error(data.detail || `Request failed (${res.status})`);
     }
@@ -358,6 +989,113 @@
     el.classList.remove("hidden");
   }
 
+  // ---------- Saved Households (Multi-Family Quick Switch) ----------
+  function loadProfiles() {
+    try { return JSON.parse(localStorage.getItem("pantry_profiles") || "[]"); }
+    catch { return []; }
+  }
+  function saveProfiles(list) {
+    localStorage.setItem("pantry_profiles", JSON.stringify(list));
+  }
+  function profileKey(mode, url) {
+    return `${mode}:${(url || "").replace(/\/+$/, "").toLowerCase()}`;
+  }
+  function rememberCurrentProfile() {
+    if (!isNative || !state.mode || !state.user) return;
+    const key = profileKey(state.mode, state.mode === "host" ? "local-host" : state.serverUrl);
+    const list = loadProfiles();
+    const entry = {
+      key,
+      name: state.householdName || "Household",
+      mode: state.mode,
+      serverUrl: state.serverUrl || "",
+      lanUrl: state.lanUrl || "",
+      token: state.token || "",
+      username: state.user.username || "",
+    };
+    const idx = list.findIndex((p) => p.key === key);
+    if (idx >= 0) list[idx] = entry;
+    else list.unshift(entry);
+    saveProfiles(list);
+  }
+  async function switchToProfile(key) {
+    const p = loadProfiles().find((x) => x.key === key);
+    if (!p) return;
+    if (state.sse) { state.sse.close(); state.sse = null; }
+    state.mode = p.mode;
+    state.serverUrl = p.serverUrl || "";
+    state.lanUrl = p.lanUrl || "";
+    state.token = p.token || "";
+    localStorage.setItem("pantry_mode", state.mode);
+    if (state.serverUrl) localStorage.setItem("pantry_server_url", state.serverUrl);
+    else localStorage.removeItem("pantry_server_url");
+    if (state.lanUrl) localStorage.setItem("pantry_lan_url", state.lanUrl);
+    else localStorage.removeItem("pantry_lan_url");
+    if (state.token) localStorage.setItem("pantry_token", state.token);
+    else localStorage.removeItem("pantry_token");
+    await boot();
+    toast(`Switched to ${p.name}`);
+  }
+  function removeProfile(key) {
+    const list = loadProfiles().filter((x) => x.key !== key);
+    saveProfiles(list);
+    renderSavedHouseholds();
+    toast("Removed saved household");
+  }
+  function renderSavedHouseholds() {
+    if (!isNative) return;
+    const list = loadProfiles();
+    const activeKey = profileKey(state.mode, state.mode === "host" ? "local-host" : state.serverUrl);
+
+    const buildRows = (includeActive) =>
+      list
+        .map((p) => {
+          const isActive = p.key === activeKey && !$("#app-view").classList.contains("hidden");
+          const canTap = !isActive || includeActive;
+          const sub = p.mode === "host"
+            ? `Hosted on this device${p.lanUrl ? " · " + p.lanUrl : ""}`
+            : p.mode === "local"
+            ? "Offline local storage"
+            : p.serverUrl;
+          return `
+            <div class="invite-box" ${canTap ? `data-switch-profile="${esc(p.key)}"` : ""} style="margin-bottom:8px;align-items:center;gap:8px;cursor:${canTap ? "pointer" : "default"};${isActive ? "border-color:var(--accent);background:#122724;" : ""}">
+              <div style="flex:1;min-width:0;overflow:hidden">
+                <div style="font-weight:600;color:var(--text);font-size:14px">${esc(p.name)}${isActive ? ' <span class="badge">Active</span>' : ""}</div>
+                <div style="font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(sub)}</div>
+              </div>
+              <button type="button" class="small danger" data-remove-profile="${esc(p.key)}" title="Remove saved household">✕</button>
+            </div>
+          `;
+        })
+        .join("");
+
+    const famWrap = $("#saved-households-wrap");
+    const famList = $("#saved-households-list");
+    if (famWrap && famList) {
+      famWrap.classList.toggle("hidden", list.length === 0);
+      famList.innerHTML = buildRows(false);
+    }
+    const connWrap = $("#connect-saved-wrap");
+    const connList = $("#connect-saved-list");
+    if (connWrap && connList) {
+      connWrap.classList.toggle("hidden", list.length === 0);
+      connList.innerHTML = buildRows(true);
+    }
+
+    document.querySelectorAll("[data-switch-profile]").forEach((row) => {
+      row.onclick = (e) => {
+        if (e.target.closest("[data-remove-profile]")) return;
+        switchToProfile(row.dataset.switchProfile);
+      };
+    });
+    document.querySelectorAll("[data-remove-profile]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        removeProfile(btn.dataset.removeProfile);
+      };
+    });
+  }
+
   // ---------- Boot & Auth ----------
   async function boot() {
     if (!isNative && "serviceWorker" in navigator) {
@@ -367,13 +1105,33 @@
 
     if (isNative) {
       $("#change-server-btn").classList.remove("hidden");
+      if (canHostLocally) {
+        $("#host-computer-wrap").classList.remove("hidden");
+        $("#host-computer-btn").textContent = isTauriDesktop ? "Host on This Computer" : "Host on This Phone";
+        $("#connect-server-btn").classList.remove("primary");
+        $("#offline-divider").classList.add("hidden");
+        $("#use-local-btn").classList.add("hidden");
+      }
       if (!state.mode) {
         showAuth("connect");
         return;
       }
+      if (state.mode === "host" && canHostLocally) {
+        try {
+          const info = await startLocalHost();
+          state.serverUrl = info.local_url;
+          state.lanUrl = info.lan_url;
+          localStorage.setItem("pantry_server_url", info.local_url);
+          localStorage.setItem("pantry_lan_url", info.lan_url);
+        } catch (err) {
+          showAuth("connect");
+          showAuthError(`Could not start local server: ${err.message || err}`);
+          return;
+        }
+      }
       if (state.mode === "local") {
-        state.householdName = "My Phone Pantry";
-        state.user = { id: 1, username: "this-phone", display_name: "Offline Mode", role: "member" };
+        state.householdName = "Local Pantry";
+        state.user = { id: 1, username: "local", display_name: "Offline Mode", role: "member" };
         enterApp();
         return;
       }
@@ -387,6 +1145,18 @@
     try {
       st = await api("/api/auth/status");
     } catch (err) {
+      const saved = loadProfiles().find((p) => p.key === profileKey(state.mode, state.mode === "host" ? "local-host" : state.serverUrl));
+      if (isNative && saved && saved.token) {
+        state.householdName = saved.name || "Pantry";
+        state.categories = DEFAULT_CATEGORIES;
+        state.locations = DEFAULT_LOCATIONS;
+        populateSelects();
+        state.user = { id: 0, username: saved.username || "offline", display_name: saved.username || "Offline", role: "member" };
+        await enterApp();
+        setConnStatus("off");
+        toast("Host offline — changes will sync when reconnected");
+        return;
+      }
       if (isNative) {
         showAuth("connect");
         showAuthError(`Could not reach server: ${err.message}`);
@@ -418,7 +1188,8 @@
     }
 
     state.user = st.user;
-    enterApp();
+    await enterApp();
+    if (loadOfflineQueue().length > 0) flushOfflineQueue();
   }
 
   function showAuth(mode) {
@@ -431,9 +1202,12 @@
     showAuthError("");
 
     if (mode === "connect") {
-      $("#server-url").value = state.serverUrl || "";
+      $("#server-url").value = state.mode === "host" ? "" : (state.serverUrl || "");
       $("#auth-title").textContent = "Pantry";
-      $("#auth-sub").textContent = "Connect to a self-hosted server or run locally on this phone.";
+      $("#auth-sub").textContent = canHostLocally
+        ? "Host a household server on this device, or connect to an existing one."
+        : "Connect to a self-hosted server or store data locally on this device.";
+      renderSavedHouseholds();
     } else if (mode === "setup") {
       $("#auth-title").textContent = "Create Your Household";
       $("#auth-sub").textContent = "Set up an admin account to get started.";
@@ -450,16 +1224,33 @@
     $("#auth-view").classList.add("hidden");
     $("#app-view").classList.remove("hidden");
     $("#hh-name").textContent = state.householdName;
-    $("#user-label").textContent =
-      state.mode === "local" ? "On-device (offline)" : `${state.user.display_name} (${state.user.role})`;
+    const uTxt = state.mode === "local" ? "On-device (offline)" : `${state.user.display_name} (${state.user.role})`;
+    $("#user-label").textContent = uTxt;
+    if ($("#side-hh-name")) $("#side-hh-name").textContent = state.householdName;
+    if ($("#side-user-label")) $("#side-user-label").textContent = uTxt;
     $("#admin-panel").classList.toggle("hidden", state.mode === "local" || state.user.role !== "admin");
+    if ($("#danger-panel")) {
+      $("#danger-panel").classList.toggle("hidden", state.mode === "local" || state.user.role !== "admin");
+    }
     $("#connection-panel").classList.toggle("hidden", !isNative);
     $("#logout-btn").classList.toggle("hidden", state.mode === "local");
     if (isNative) {
+      const isHost = state.mode === "host";
       $("#connection-desc").textContent =
         state.mode === "local"
-          ? "Running locally on this phone. Data stays on this device."
+          ? "Running locally on this device."
+          : isHost
+          ? "Hosting Pantry server on this device. Connect other devices on your Wi-Fi using the URL below:"
           : `Connected to ${state.serverUrl}`;
+      const lanBox = $("#host-lan-box");
+      if (lanBox) {
+        lanBox.classList.toggle("hidden", !isHost || !state.lanUrl);
+        if (isHost && state.lanUrl) {
+          $("#host-lan-url").textContent = state.lanUrl;
+        }
+      }
+      rememberCurrentProfile();
+      renderSavedHouseholds();
     }
     await Promise.all([refreshItems(), refreshMembers()]);
     if (state.mode !== "local") connectSSE();
@@ -468,26 +1259,44 @@
 
   function connectSSE() {
     if (state.sse) state.sse.close();
-    const dot = $("#live-dot");
     const base = state.serverUrl || "";
     const qs = state.token ? `?token=${encodeURIComponent(state.token)}` : "";
     const es = new EventSource(`${base}/api/events${qs}`);
     state.sse = es;
-    es.onopen = () => dot.classList.remove("off");
-    es.onerror = () => dot.classList.add("off");
+    es.onopen = () => {
+      if (loadOfflineQueue().length > 0) {
+        flushOfflineQueue();
+      } else {
+        setConnStatus("online");
+      }
+    };
+    es.onerror = () => {
+      setConnStatus("off");
+    };
     es.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data);
-        if (msg.event === "items_updated") refreshItems();
+        if (msg.event === "items_updated" && !flushingQueue) {
+          if (inFlightMutations > 0 || Date.now() - lastLocalMutAt < 650) {
+            scheduleQuietSync();
+          } else {
+            refreshItems();
+          }
+        }
         if (msg.event === "member_updated") refreshMembers();
       } catch {}
     };
   }
 
+  window.addEventListener("online", () => {
+    if (state.mode !== "local" && state.user) flushOfflineQueue();
+  });
+
   async function refreshItems() {
     const data = await api("/api/items");
     state.items = data.items || [];
     state.activity = data.activity || [];
+    if (!data.offline) saveCachedItems(state.items);
     renderAll();
   }
 
@@ -523,25 +1332,122 @@
 
   function renderBadges() {
     const count = state.items.filter((i) => i.on_list && !i.in_cart).length;
-    [$("#desk-shop-badge"), $("#mob-shop-badge")].forEach((b) => {
+    [$("#desk-shop-badge"), $("#mob-shop-badge"), $("#side-shop-badge")].filter(Boolean).forEach((b) => {
       b.textContent = count;
       b.classList.toggle("empty", count === 0);
     });
+    const aside = $("#aside-shop-list");
+    if (aside) {
+      const needItems = [
+        ...state.items.filter((i) => i.on_list && !i.in_cart && i.quantity === 0),
+        ...state.items.filter((i) => i.on_list && !i.in_cart && i.quantity > 0),
+      ];
+      if (!needItems.length) {
+        aside.innerHTML = `<div style="font-size:13px;color:var(--muted);padding:12px 4px;text-align:center">Everything is stocked!</div>`;
+      } else {
+        aside.innerHTML = needItems
+          .map(
+            (i) => `<div class="aside-row ${i.quantity === 0 ? "out" : "low"}">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(i.name)}</span>
+              <span class="pill ${i.quantity === 0 ? "out" : "low"}">${i.quantity === 0 ? `Need ${i.needed}` : "Low"}</span>
+            </div>`
+          )
+          .join("");
+      }
+    }
+  }
+
+  function sortItems(list, sortKey) {
+    const arr = list.slice();
+    if (sortKey === "name") arr.sort((a, b) => a.name.localeCompare(b.name));
+    else if (sortKey === "qty-asc") arr.sort((a, b) => (a.quantity - b.quantity) || a.name.localeCompare(b.name));
+    else if (sortKey === "qty-desc") arr.sort((a, b) => (b.quantity - a.quantity) || a.name.localeCompare(b.name));
+    else if (sortKey === "need-desc") arr.sort((a, b) => (b.needed - a.needed) || a.name.localeCompare(b.name));
+    else if (sortKey === "category") arr.sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+    return arr;
+  }
+
+  const INV_SORT_OPTS = [
+    { id: "manual", label: "Manual" },
+    { id: "name", label: "Name A–Z" },
+    { id: "qty-asc", label: "Qty Low → High" },
+    { id: "qty-desc", label: "Qty High → Low" },
+    { id: "category", label: "Category" },
+  ];
+  const SHOP_SORT_OPTS = [
+    { id: "manual", label: "Manual" },
+    { id: "name", label: "Name A–Z" },
+    { id: "need-desc", label: "Needed High → Low" },
+    { id: "category", label: "Category" },
+  ];
+
+  function renderSortPopover(kind) {
+    const isShop = kind === "shop";
+    const opts = isShop ? SHOP_SORT_OPTS : INV_SORT_OPTS;
+    const cur = isShop ? state.shopSort : state.invSort;
+    const btn = $(isShop ? "#shop-sort-btn" : "#inv-sort-btn");
+    const pop = $(isShop ? "#shop-sort-pop" : "#inv-sort-pop");
+    if (!btn || !pop) return;
+
+    const activeOpt = opts.find((o) => o.id === cur) || opts[0];
+    btn.textContent = cur === "manual" ? "Sort" : `Sort: ${activeOpt.label}`;
+    btn.classList.toggle("active", cur !== "manual");
+
+    pop.innerHTML = `
+      <div>
+        <div class="filter-pop-group-label">Sort By</div>
+        <div class="filter-pop-chips">
+          ${opts.map((o) => `<button type="button" class="chip ${cur === o.id ? "active" : ""}" data-s-kind="${kind}" data-s-val="${o.id}">${esc(o.label)}</button>`).join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderFilterPopover(kind) {
+    const isShop = kind === "shop";
+    const statuses = isShop ? state.shopStatuses : state.invStatuses;
+    const cats = isShop ? state.shopCats : state.invCats;
+    const btn = $(isShop ? "#shop-filter-btn" : "#inv-filter-btn");
+    const clearBtn = $(isShop ? "#shop-clear-btn" : "#inv-clear-btn");
+    const pop = $(isShop ? "#shop-filter-pop" : "#inv-filter-pop");
+    if (!btn || !pop) return;
+
+    const activeCount = statuses.size + cats.size;
+    btn.textContent = activeCount > 0 ? `Filter (${activeCount})` : "Filter";
+    btn.classList.toggle("active", activeCount > 0);
+    if (clearBtn) clearBtn.classList.toggle("hidden", activeCount === 0);
+
+    const pool = isShop ? state.items.filter((i) => i.on_list && !i.in_cart) : state.items;
+    const usedCats = Array.from(new Set(pool.map((i) => i.category))).sort();
+
+    pop.innerHTML = `
+      <div>
+        <div class="filter-pop-group-label">Status</div>
+        <div class="filter-pop-chips">
+          ${!isShop ? `<button type="button" class="chip ${statuses.has("in-stock") ? "active" : ""}" data-f-kind="${kind}" data-f-status="in-stock">In Stock</button>` : ""}
+          <button type="button" class="chip ${statuses.has("low") ? "active" : ""}" data-f-kind="${kind}" data-f-status="low">Running Low</button>
+          <button type="button" class="chip ${statuses.has("out") ? "active" : ""}" data-f-kind="${kind}" data-f-status="out">Out of Stock</button>
+        </div>
+      </div>
+      ${usedCats.length ? `
+      <div>
+        <div class="filter-pop-group-label">Categories</div>
+        <div class="filter-pop-chips">
+          ${usedCats.map((c) => `<button type="button" class="chip ${cats.has(c) ? "active" : ""}" data-f-kind="${kind}" data-f-cat="${esc(c)}">${esc(c)}</button>`).join("")}
+        </div>
+      </div>` : ""}
+      <div class="filter-pop-foot">
+        <button type="button" class="ghost small" data-f-clear="${kind}" ${activeCount === 0 ? "disabled" : ""}>Clear Filters</button>
+        <button type="button" class="small primary" data-f-close="${kind}">Done</button>
+      </div>
+    `;
   }
 
   function renderChips() {
-    const outCount = state.items.filter((i) => i.on_list).length;
-    if (state.filter === "low" && outCount === 0) state.filter = "all";
-    const usedCats = Array.from(new Set(state.items.map((i) => i.category))).sort();
-    const chips = [{ id: "all", label: `All (${state.items.length})` }];
-    if (outCount > 0) chips.push({ id: "low", label: `Out / Low (${outCount})` });
-    usedCats.forEach((c) => chips.push({ id: `cat:${c}`, label: c }));
-    $("#inv-chips").innerHTML = chips
-      .map(
-        (c) =>
-          `<button class="chip ${state.filter === c.id ? "active" : ""}" data-filter="${esc(c.id)}">${esc(c.label)}</button>`
-      )
-      .join("");
+    renderFilterPopover("inv");
+    renderSortPopover("inv");
+    renderFilterPopover("shop");
+    renderSortPopover("shop");
   }
 
   function renderSelectBar() {
@@ -565,15 +1471,21 @@
 
   function getFilteredInventory() {
     const q = state.search.trim().toLowerCase();
-    return state.items.filter((item) => {
-      if (state.filter === "low" && !item.on_list) return false;
-      if (state.filter.startsWith("cat:") && item.category !== state.filter.slice(4)) return false;
+    const filtered = state.items.filter((item) => {
+      if (state.invStatuses.size > 0) {
+        const matchIn = state.invStatuses.has("in-stock") && item.quantity > 0;
+        const matchOut = state.invStatuses.has("out") && item.quantity === 0;
+        const matchLow = state.invStatuses.has("low") && item.quantity > 0 && item.low_stock;
+        if (!matchIn && !matchOut && !matchLow) return false;
+      }
+      if (state.invCats.size > 0 && !state.invCats.has(item.category)) return false;
       if (q) {
         const hay = `${item.name} ${item.category} ${item.barcode} ${item.notes}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
+    return sortItems(filtered, state.invSort);
   }
 
   const COG_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`;
@@ -667,34 +1579,21 @@
 
   function renderShopping() {
     renderShopSelectBar();
+    renderFilterPopover("shop");
     const q = state.shopSearch.trim().toLowerCase();
     const matchSearch = (i) => {
+      if (state.shopCats.size > 0 && !state.shopCats.has(i.category)) return false;
       if (!q) return true;
       return `${i.name} ${i.category} ${i.barcode} ${i.notes}`.toLowerCase().includes(q);
     };
-    const allOut = state.items.filter((i) => i.on_list && !i.in_cart && i.quantity === 0 && matchSearch(i));
-    const allLow = state.items.filter((i) => i.on_list && !i.in_cart && i.quantity > 0 && matchSearch(i));
+    const allOut = sortItems(state.items.filter((i) => i.on_list && !i.in_cart && i.quantity === 0 && matchSearch(i)), state.shopSort);
+    const allLow = sortItems(state.items.filter((i) => i.on_list && !i.in_cart && i.quantity > 0 && matchSearch(i)), state.shopSort);
     const inCart = state.items.filter((i) => i.in_cart && matchSearch(i));
 
-    // Auto-reset filter if that bucket is now empty
-    if (state.shopFilter === "out" && allOut.length === 0) state.shopFilter = "all";
-    if (state.shopFilter === "low" && allLow.length === 0) state.shopFilter = "all";
-
-    const shopChipsEl = $("#shop-chips");
-    if (shopChipsEl) {
-      const chips = [{ id: "all", label: `All (${allOut.length + allLow.length})` }];
-      if (allOut.length > 0) chips.push({ id: "out", label: `Out of Stock (${allOut.length})` });
-      if (allLow.length > 0) chips.push({ id: "low", label: `Running Low (${allLow.length})` });
-      shopChipsEl.innerHTML = chips
-        .map(
-          (c) =>
-            `<button class="chip ${state.shopFilter === c.id ? "active" : ""}" data-shop-filter="${c.id}">${esc(c.label)}</button>`
-        )
-        .join("");
-    }
-
-    const outItems = state.shopFilter === "low" ? [] : allOut;
-    const lowItems = state.shopFilter === "out" ? [] : allLow;
+    const showOut = state.shopStatuses.size === 0 || state.shopStatuses.has("out");
+    const showLow = state.shopStatuses.size === 0 || state.shopStatuses.has("low");
+    const outItems = showOut ? allOut : [];
+    const lowItems = showLow ? allLow : [];
 
     $("#checkout-bar").classList.toggle("hidden", inCart.length === 0);
     $("#checkout-count").textContent = `${inCart.length} in cart`;
@@ -787,15 +1686,28 @@
 
     $("#invites-list").innerHTML = state.invites
       .map((inv) => {
-        const base = state.serverUrl || location.origin;
+        const base = (state.mode === "host" && state.lanUrl) ? state.lanUrl : (state.serverUrl || location.origin);
         const url = `${base}/?invite=${inv.code}`;
         return `
         <div class="invite-box">
           <span>${esc(inv.code)}</span>
-          <button class="small" data-copy="${esc(url)}">Copy Link</button>
+          <div style="display:flex;gap:6px;flex-shrink:0">
+            <button class="small" data-copy="${esc(url)}">Copy Link</button>
+            <button class="small danger" data-revoke-invite="${esc(inv.code)}" title="Delete invite link">✕</button>
+          </div>
         </div>`;
       })
       .join("");
+
+    $$("[data-revoke-invite]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api(`/api/invites/${encodeURIComponent(btn.dataset.revokeInvite)}`, { method: "DELETE" });
+          await refreshMembers();
+          toast("Invite link deleted");
+        } catch (err) { toast(err.message); }
+      };
+    });
   }
 
   function renderActivity() {
@@ -981,7 +1893,57 @@
     });
   }
 
+  if ($("#delete-server-btn")) {
+    $("#delete-server-btn").onclick = () => {
+      $("#delete-server-sub").textContent = `Are you sure you want to delete "${state.householdName}"? This will permanently erase all items, members, and invite links on this server. This action is irreversible.`;
+      $("#delete-server-modal").classList.remove("hidden");
+    };
+    $("#delete-server-cancel").onclick = () => $("#delete-server-modal").classList.add("hidden");
+    $("#delete-server-confirm").onclick = async () => {
+      try {
+        await api("/api/server/reset", { method: "POST" });
+        $("#delete-server-modal").classList.add("hidden");
+        const curKey = profileKey(state.mode, state.mode === "host" ? "local-host" : state.serverUrl);
+        saveProfiles(loadProfiles().filter((p) => p.key !== curKey));
+        saveCachedItems([]);
+        saveOfflineQueue([]);
+        saveBaseSnapshots({});
+        if (state.sse) { state.sse.close(); state.sse = null; }
+        stopHeartbeat();
+        stopReconnectLoop();
+        state.token = "";
+        localStorage.removeItem("pantry_token");
+        if (isNative && state.mode !== "host") {
+          state.mode = "";
+          state.serverUrl = "";
+          localStorage.removeItem("pantry_mode");
+          localStorage.removeItem("pantry_server_url");
+        }
+        toast("Server deleted");
+        await boot();
+      } catch (err) {
+        toast(err.message || "Could not delete server");
+      }
+    };
+  }
+
   // ---------- Event Listeners ----------
+  if ($("#host-computer-btn")) {
+    $("#host-computer-btn").addEventListener("click", async () => {
+      state.mode = "host";
+      state.token = "";
+      localStorage.setItem("pantry_mode", "host");
+      localStorage.removeItem("pantry_token");
+      await boot();
+    });
+  }
+
+  if ($("#copy-lan-btn")) {
+    $("#copy-lan-btn").addEventListener("click", () => {
+      if (state.lanUrl) navigator.clipboard.writeText(state.lanUrl).then(() => toast("Server URL copied"));
+    });
+  }
+
   $("#connect-server-btn").addEventListener("click", async () => {
     let url = $("#server-url").value.trim().replace(/\/+$/, "");
     if (!url) { showAuthError("Enter a server URL"); return; }
@@ -1093,22 +2055,115 @@
     openItemModal(null, { name: q, quantity: 0, min_quantity: 1 });
   };
 
-  $("#inv-chips").addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-filter]");
-    if (!btn) return;
-    state.filter = btn.dataset.filter;
-    renderChips();
-    renderInventory();
-  });
+  function bindFilterSort(kind) {
+    const isShop = kind === "shop";
+    const filterBtn = $(isShop ? "#shop-filter-btn" : "#inv-filter-btn");
+    const sortBtn = $(isShop ? "#shop-sort-btn" : "#inv-sort-btn");
+    const clearBtn = $(isShop ? "#shop-clear-btn" : "#inv-clear-btn");
+    const pop = $(isShop ? "#shop-filter-pop" : "#inv-filter-pop");
+    const sortPop = $(isShop ? "#shop-sort-pop" : "#inv-sort-pop");
+    const refresh = () => {
+      renderFilterPopover(kind);
+      renderSortPopover(kind);
+      if (isShop) renderShopping(); else renderInventory();
+    };
+    const clearAll = () => {
+      if (isShop) { state.shopStatuses.clear(); state.shopCats.clear(); }
+      else { state.invStatuses.clear(); state.invCats.clear(); }
+      refresh();
+    };
 
-  $("#shop-chips").addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-shop-filter]");
-    if (!btn) return;
-    state.shopFilter = btn.dataset.shopFilter;
-    renderShopping();
-  });
+    if (filterBtn && pop) {
+      filterBtn.onclick = () => {
+        if (sortPop) sortPop.classList.add("hidden");
+        renderFilterPopover(kind);
+        pop.classList.toggle("hidden");
+      };
+    }
+    if (sortBtn && sortPop) {
+      sortBtn.onclick = () => {
+        if (pop) pop.classList.add("hidden");
+        renderSortPopover(kind);
+        sortPop.classList.toggle("hidden");
+      };
+    }
+    if (clearBtn) clearBtn.onclick = clearAll;
+    if (sortPop) {
+      sortPop.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-s-val]");
+        if (!btn) return;
+        if (isShop) state.shopSort = btn.dataset.sVal;
+        else state.invSort = btn.dataset.sVal;
+        sortPop.classList.add("hidden");
+        refresh();
+      });
+    }
+    if (pop) {
+      pop.addEventListener("click", (e) => {
+        const stBtn = e.target.closest("[data-f-status]");
+        if (stBtn) {
+          const set = isShop ? state.shopStatuses : state.invStatuses;
+          const val = stBtn.dataset.fStatus;
+          if (set.has(val)) set.delete(val); else set.add(val);
+          refresh();
+          return;
+        }
+        const catBtn = e.target.closest("[data-f-cat]");
+        if (catBtn) {
+          const set = isShop ? state.shopCats : state.invCats;
+          const val = catBtn.dataset.fCat;
+          if (set.has(val)) set.delete(val); else set.add(val);
+          refresh();
+          return;
+        }
+        if (e.target.closest("[data-f-clear]")) {
+          clearAll();
+          return;
+        }
+        if (e.target.closest("[data-f-close]")) {
+          pop.classList.add("hidden");
+        }
+      });
+    }
+  }
+  bindFilterSort("inv");
+  bindFilterSort("shop");
 
   $("#add-item-btn").onclick = () => openItemModal();
+  if ($("#side-add-btn")) $("#side-add-btn").onclick = () => openItemModal();
+  if ($("#desk-inv-select-btn")) {
+    $("#desk-inv-select-btn").onclick = () => {
+      if (state.selectMode) exitSelectMode();
+      else { state.selectMode = true; renderInventory(); }
+    };
+  }
+  if ($("#desk-shop-select-btn")) {
+    $("#desk-shop-select-btn").onclick = () => {
+      if (state.shopSelectMode) exitShopSelectMode();
+      else { state.shopSelectMode = true; renderShopping(); }
+    };
+  }
+
+  // Desktop keyboard shortcuts: / to search, N for new item, Esc to close/exit
+  document.addEventListener("keydown", (e) => {
+    if (!state.user) return;
+    if (e.key === "Escape") {
+      if (!$("#item-modal").classList.contains("hidden")) closeItemModal();
+      if (state.selectMode) exitSelectMode();
+      if (state.shopSelectMode) exitShopSelectMode();
+      return;
+    }
+    const tag = (document.activeElement && document.activeElement.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "/") {
+      e.preventDefault();
+      const inp = state.tab === "shopping" ? $("#shop-search") : $("#inv-search");
+      if (inp) inp.focus();
+    } else if (e.key.toLowerCase() === "n" && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault();
+      openItemModal(null, state.tab === "shopping" ? { quantity: 0, min_quantity: 1 } : {});
+    }
+  });
   $("#modal-close").onclick = closeItemModal;
   $("#f-cancel").onclick = closeItemModal;
   $("#item-modal").addEventListener("click", (e) => {
@@ -1172,6 +2227,15 @@
   let holdStartX = 0;
   let holdStartY = 0;
   let suppressNextClick = false;
+  let suppressTimer = null;
+  function armSuppressClick() {
+    suppressNextClick = true;
+    if (suppressTimer) clearTimeout(suppressTimer);
+    suppressTimer = setTimeout(() => {
+      suppressNextClick = false;
+      suppressTimer = null;
+    }, 120);
+  }
   let dragCard = null;
   let dragMoved = false;
   let dragOriginY = 0;
@@ -1269,7 +2333,7 @@
     }, 165);
 
     if (!moved) return;
-    suppressNextClick = true;
+    armSuppressClick();
 
     const orderedIds = Array.from(invListEl.querySelectorAll(".inv-card")).map((c) => Number(c.dataset.id));
     const byId = new Map(state.items.map((i) => [i.id, i]));
@@ -1315,7 +2379,7 @@
 
     holdTimer = setTimeout(() => {
       holdTimer = null;
-      suppressNextClick = true;
+      armSuppressClick();
       state.selectMode = true;
       state.selectedIds.add(id);
       if (navigator.vibrate) navigator.vibrate(25);
@@ -1455,7 +2519,7 @@
       }, 165);
 
       if (!moved) return;
-      suppressNextClick = true;
+      armSuppressClick();
 
       const sectionIds = Array.from(containerEl.querySelectorAll(".shop-card")).map((c) => Number(c.dataset.id));
       const sectionSet = new Set(sectionIds);
@@ -1497,7 +2561,7 @@
       }
       sHoldTimer = setTimeout(() => {
         sHoldTimer = null;
-        suppressNextClick = true;
+        armSuppressClick();
         state.shopSelectMode = true;
         state.shopSelectedIds.add(id);
         if (navigator.vibrate) navigator.vibrate(25);
@@ -1595,7 +2659,7 @@
     swCard = null; swWrap = null; swActive = false; swDx = 0;
     if (!active) return;
 
-    suppressNextClick = true;
+    armSuppressClick();
     const threshold = Math.min(130, card.offsetWidth * 0.36);
     if (dx < -threshold) {
       const id = Number(wrap.dataset.id);
@@ -1696,14 +2760,20 @@
   document.addEventListener("click", async (e) => {
     if (suppressNextClick) { suppressNextClick = false; return; }
 
-    if (state.selectMode && !e.target.closest("#inv-list") && !e.target.closest("#select-bar")) {
+    if (
+      state.selectMode &&
+      !e.target.closest("#inv-list") &&
+      !e.target.closest("#select-bar") &&
+      !e.target.closest("#desk-inv-select-btn")
+    ) {
       exitSelectMode();
     }
     if (
       state.shopSelectMode &&
       !e.target.closest("#shop-out") &&
       !e.target.closest("#shop-low") &&
-      !e.target.closest("#shop-select-bar")
+      !e.target.closest("#shop-select-bar") &&
+      !e.target.closest("#desk-shop-select-btn")
     ) {
       exitShopSelectMode();
     }
@@ -1795,7 +2865,7 @@
         await api(`/api/items/${id}`, { method: "DELETE" });
         toast(`Deleted ${item.name}`);
       }
-      await refreshItems();
+      if (state.mode === "local") await refreshItems();
     } catch (err) {
       toast(err.message);
     }

@@ -15,3 +15,8 @@ mobile/android/app/build/
 mobile/android/local.properties
 mobile/ios/.build/
 mobile/ios/Sources/Pantry/www/
+
+# Desktop build artifacts
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/

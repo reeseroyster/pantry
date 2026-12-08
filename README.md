@@ -3,14 +3,51 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/reeseroyster/pantry/releases/latest">
+  <a href="https://github.com/reeseroyster/pantry/releases/latest/download/pantry-android.apk">
     <img src="https://img.shields.io/badge/Android-Download_APK-34d399?style=for-the-badge&logo=android&logoColor=062117" alt="Download Android APK" />
   </a>
-  <img src="https://img.shields.io/badge/License-MIT-60a5fa?style=for-the-badge" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Self--Hosted-SQLite_+_FastAPI-1f2630?style=for-the-badge" alt="Self-Hosted" />
+  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/reeseroyster/pantry">
+    <img src="https://img.shields.io/badge/Obtainium-Auto_Updates-8b5cf6?style=for-the-badge&logo=android&logoColor=ffffff" alt="Get it on Obtainium" />
+  </a>
+  <a href="https://github.com/reeseroyster/pantry/releases/latest">
+    <img src="https://img.shields.io/badge/Linux-AppImage_%2F_DEB_%2F_RPM-f59e0b?style=for-the-badge&logo=linux&logoColor=062117" alt="Download for Linux" />
+  </a>
+  <a href="https://github.com/reeseroyster/pantry/releases/latest">
+    <img src="https://img.shields.io/badge/macOS-Universal_DMG-e6edf3?style=for-the-badge&logo=apple&logoColor=0d1117" alt="Download for macOS" />
+  </a>
+  <a href="https://github.com/reeseroyster/pantry/releases/latest">
+    <img src="https://img.shields.io/badge/Windows-EXE_%2F_MSI-60a5fa?style=for-the-badge&logo=windows&logoColor=062117" alt="Download for Windows" />
+  </a>
 </p>
 
-Self-hosted household inventory and shopping list app. Track groceries and toiletries, mark items out when you finish them, and restock by barcode or receipt scan. Runs on your own server or offline on a phone, with live family sync and no external services.
+Self-hosted household inventory and shopping list. Track what you have at home, mark items **Low** or **Out** to add them to your shopping list, and restock by barcode or receipt scan. Syncs live across your family's devices with offline support and no cloud accounts.
+
+## Quick Start
+
+Pick whichever setup fits you best:
+
+### 1. Easiest: Host right from your Computer or Android Phone
+No terminal or server required.
+
+1. Download **Pantry** for your computer or Android phone using the buttons above.
+2. Open the app and click **Host on This Computer** (or **Host on This Phone**).
+3. Create your household name, username, and password.
+4. Open **Family** to copy your server link or generate a single-use invite link for family members on your Wi-Fi.
+
+### 2. Always-On Home Server (Docker)
+Run Pantry headless on a home server or NAS, then open it in any browser or connect from the apps:
+
+```bash
+docker build -t pantry .
+docker run -d --name pantry -p 8080:8080 -v pantry_data:/data pantry
+```
+
+Open `http://<server-ip>:8080` to create your household admin account.
+
+### 3. Joining on iPhone or Web Browser
+1. Open the invite link your household admin sends you in Safari (or any browser).
+2. Pick a username and password.
+3. Optional on iPhone: tap **Share -> Add to Home Screen** so it opens like a normal app.
 
 ## Screenshots
 
@@ -22,68 +59,21 @@ Self-hosted household inventory and shopping list app. Track groceries and toile
 | :---: | :---: | :---: |
 | <img src="docs/screenshots/mobile-inventory.png" width="230" alt="Mobile Inventory" /> | <img src="docs/screenshots/mobile-shopping.png" width="230" alt="Mobile Shopping List" /> | ![Scanner](docs/screenshots/scan.png) |
 
-## How it works
+## Features
 
-- **Inventory to shopping list**: Every item tracks quantity and a minimum threshold (default `1`). Tap **Low** when something like a jug of milk is running low, or tap **Out** when it is gone. The Shopping tab splits items into **Out of Stock** on top and **Running Low** below, with dynamic filter chips and a `− N +` needed stepper.
-- **Shopping cart**: Tap anywhere on a shopping card to check it into your cart, then hit **Finish Trip & Restock** in the floating bottom bar to add everything back into inventory.
-- **Gestures & organization**: Long-press any item on Inventory or Shopping to enter Select Mode (`Select All`, `Delete`/`Remove`, and smooth drag-to-reorder). Swipe left on any card to delete or remove it. Tap the gear icon (`⚙`) to edit item settings.
-- **Barcode scanning**: Android uses native CameraX + offline Google ML Kit for instant barcode scanning with Flash toggle. Browser/PWA uses local `html5-qrcode`.
-- **Receipt Scan**: Snap or pick a receipt photo. On Android, offline ML Kit reads the receipt (including sideways or tilted photos), extracts printed UPC barcodes to match and learn items automatically, stops cleanly at totals, and opens a review checklist.
-- **Family sharing**: Create household logins with plain usernames and strong passwords (10+ characters) or generate a 7-day invite link. Updates sync live over Server-Sent Events.
-- **Mobile modes**: The Android and iOS apps connect to any self-hosted Pantry server or run completely offline on the phone.
+- **Automatic shopping list**: Mark any item **Out** or **Low** and it lands in the Shopping tab (Out of Stock on top, Running Low below). Tap items into your cart at the store, then hit **Finish Trip & Restock**.
+- **Filter & Sort**: Filter by **In Stock** (to see only what you have on hand), **Running Low**, **Out of Stock**, or category, and sort by manual order, name, quantity, or category.
+- **Fast gestures**: Long-press any item to enter Select Mode (Select All, Delete, drag-to-reorder). Swipe left to delete. Tap the gear icon (`⚙`) to edit.
+- **Barcode & Receipt Scan**: Native offline barcode and receipt scanning on Android (CameraX + ML Kit) and browser scanning everywhere else.
+- **Offline sync**: Keep using Pantry when your host computer is asleep or you are away from Wi-Fi. Changes queue locally and sync automatically when reconnected, with a user-based conflict prompt if two people edited the same item offline.
+- **Multi-household switcher**: Save multiple households under **Family** and tap any card to switch instantly.
+- **Private family invites**: Single-use invite links, instant member removal, and an admin **Delete Server** option.
 
-## Run the server
+## Build from Source
 
-### Python
-
-Requires Python 3.11+ and `tesseract` (optional, only needed for receipt OCR).
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn app:app --host 0.0.0.0 --port 8080
-```
-
-Open `http://localhost:8080` to create your household admin account.
-
-Environment variables:
-- `PANTRY_DATA`: SQLite database directory (default `~/.local/share/pantry`)
-- `PANTRY_APP_NAME`: Optional title override (default `Pantry`)
-
-Note: Phone camera barcode scanning in a browser requires HTTPS (for example via a reverse proxy, Tailscale Serve/Funnel, or Cloudflare Tunnel).
-
-### Docker / Podman
-
-```bash
-docker build -t pantry .
-docker run -d --name pantry -p 8080:8080 -v pantry_data:/data pantry
-```
-
-## Mobile apps
-
-### Android
-
-Download `pantry-android.apk` from [Releases](https://github.com/reeseroyster/pantry/releases/latest), or track automatic updates with [Obtainium](https://github.com/ImranR98/Obtainium) by adding `https://github.com/reeseroyster/pantry`.
-
-To build from source (requires JDK 17+ and Android SDK):
-
-```bash
-cd mobile/android
-./gradlew :app:assembleDebug
-```
-
-The APK lands at `mobile/android/app/build/outputs/apk/debug/app-debug.apk`.
-
-### iOS
-
-Located in `mobile/ios/` as a SwiftUI `WKWebView` package (`Package.swift` + `xtool.yml`).
-
-```bash
-./mobile/ios/sync-assets.sh
-```
-
-Build with Xcode on macOS or [omarchy-apple-dev](https://github.com/joshuaswarren/omarchy-apple-dev) / `xtool` on Linux.
+- **Python server** (Python 3.11+): `pip install -r requirements.txt && uvicorn app:app --host 0.0.0.0 --port 8080`
+- **Desktop app** (Rust + Node): `cd desktop && npm install && npx tauri build`
+- **Android APK** (JDK 17+ & Android SDK): `cd mobile/android && ./gradlew :app:assembleDebug`
 
 ## License
 
