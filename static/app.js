@@ -12,8 +12,11 @@
 
   const isNative = Boolean(
     window.PANTRY_NATIVE ||
+    window.__TAURI_INTERNALS__ ||
     location.hostname === "appassets.androidplatform.net" ||
+    location.hostname === "tauri.localhost" ||
     location.protocol === "pantry:" ||
+    location.protocol === "tauri:" ||
     location.protocol === "capacitor:"
   );
 
@@ -450,8 +453,10 @@
     $("#auth-view").classList.add("hidden");
     $("#app-view").classList.remove("hidden");
     $("#hh-name").textContent = state.householdName;
-    $("#user-label").textContent =
-      state.mode === "local" ? "On-device (offline)" : `${state.user.display_name} (${state.user.role})`;
+    const uTxt = state.mode === "local" ? "On-device (offline)" : `${state.user.display_name} (${state.user.role})`;
+    $("#user-label").textContent = uTxt;
+    if ($("#side-hh-name")) $("#side-hh-name").textContent = state.householdName;
+    if ($("#side-user-label")) $("#side-user-label").textContent = uTxt;
     $("#admin-panel").classList.toggle("hidden", state.mode === "local" || state.user.role !== "admin");
     $("#connection-panel").classList.toggle("hidden", !isNative);
     $("#logout-btn").classList.toggle("hidden", state.mode === "local");
@@ -473,8 +478,14 @@
     const qs = state.token ? `?token=${encodeURIComponent(state.token)}` : "";
     const es = new EventSource(`${base}/api/events${qs}`);
     state.sse = es;
-    es.onopen = () => dot.classList.remove("off");
-    es.onerror = () => dot.classList.add("off");
+    es.onopen = () => {
+      dot.classList.remove("off");
+      if ($("#side-live-dot")) $("#side-live-dot").classList.remove("off");
+    };
+    es.onerror = () => {
+      dot.classList.add("off");
+      if ($("#side-live-dot")) $("#side-live-dot").classList.add("off");
+    };
     es.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data);
@@ -523,10 +534,29 @@
 
   function renderBadges() {
     const count = state.items.filter((i) => i.on_list && !i.in_cart).length;
-    [$("#desk-shop-badge"), $("#mob-shop-badge")].forEach((b) => {
+    [$("#desk-shop-badge"), $("#mob-shop-badge"), $("#side-shop-badge")].filter(Boolean).forEach((b) => {
       b.textContent = count;
       b.classList.toggle("empty", count === 0);
     });
+    const aside = $("#aside-shop-list");
+    if (aside) {
+      const needItems = [
+        ...state.items.filter((i) => i.on_list && !i.in_cart && i.quantity === 0),
+        ...state.items.filter((i) => i.on_list && !i.in_cart && i.quantity > 0),
+      ];
+      if (!needItems.length) {
+        aside.innerHTML = `<div style="font-size:13px;color:var(--muted);padding:12px 4px;text-align:center">Everything is stocked!</div>`;
+      } else {
+        aside.innerHTML = needItems
+          .map(
+            (i) => `<div class="aside-row ${i.quantity === 0 ? "out" : "low"}">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(i.name)}</span>
+              <span class="pill ${i.quantity === 0 ? "out" : "low"}">${i.quantity === 0 ? `Need ${i.needed}` : "Low"}</span>
+            </div>`
+          )
+          .join("");
+      }
+    }
   }
 
   function renderChips() {
@@ -1109,6 +1139,28 @@
   });
 
   $("#add-item-btn").onclick = () => openItemModal();
+  if ($("#side-add-btn")) $("#side-add-btn").onclick = () => openItemModal();
+
+  // Desktop keyboard shortcuts: / to search, N for new item, Esc to close/exit
+  document.addEventListener("keydown", (e) => {
+    if (!state.user) return;
+    if (e.key === "Escape") {
+      if (!$("#item-modal").classList.contains("hidden")) closeItemModal();
+      if (state.selectMode) exitSelectMode();
+      if (state.shopSelectMode) exitShopSelectMode();
+      return;
+    }
+    const tag = (document.activeElement && document.activeElement.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "/") {
+      e.preventDefault();
+      const inp = state.tab === "shopping" ? $("#shop-search") : $("#inv-search");
+      if (inp) inp.focus();
+    } else if (e.key.toLowerCase() === "n" && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault();
+      openItemModal(null, state.tab === "shopping" ? { quantity: 0, min_quantity: 1 } : {});
+    }
+  });
   $("#modal-close").onclick = closeItemModal;
   $("#f-cancel").onclick = closeItemModal;
   $("#item-modal").addEventListener("click", (e) => {

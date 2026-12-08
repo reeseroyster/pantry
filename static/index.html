@@ -92,7 +92,29 @@
   </div>
 
   <!-- MAIN APP -->
-  <div id="app-view" class="hidden">
+  <div id="app-view" class="app-shell hidden">
+    <!-- DESKTOP LEFT SIDEBAR -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <img src="/static/icon.svg" alt="" />
+        <div>
+          <span id="side-hh-name">Pantry</span>
+          <span class="brand-sub"><span id="side-live-dot" class="live-dot"></span><span id="side-user-label"></span></span>
+        </div>
+      </div>
+      <nav class="side-nav">
+        <button class="side-btn active" data-tab="inventory">📦 Inventory</button>
+        <button class="side-btn" data-tab="shopping">🛒 Shopping <span id="side-shop-badge" class="badge empty">0</span></button>
+        <button class="side-btn" data-tab="scan">📷 Scan</button>
+        <button class="side-btn" data-tab="family">👥 Family</button>
+      </nav>
+      <div class="sidebar-foot">
+        <button id="side-add-btn" type="button" class="primary" style="width:100%">+ New Item</button>
+        <div class="kbd-hint"><kbd>/</kbd> Search &nbsp;•&nbsp; <kbd>N</kbd> New</div>
+      </div>
+    </aside>
+
+    <div class="app-body">
     <header class="topbar">
       <div class="topbar-inner">
         <div class="brand">
@@ -114,6 +136,8 @@
     <main class="main">
       <!-- INVENTORY TAB -->
       <section id="tab-inventory">
+        <div class="inv-workspace">
+        <div class="inv-main-col">
         <div id="select-bar" class="select-bar hidden">
           <strong id="select-count">0 selected</strong>
           <div class="select-actions">
@@ -128,6 +152,15 @@
         </div>
         <div id="inv-chips" class="chips"></div>
         <div id="inv-list" class="item-list"></div>
+        </div>
+        <aside id="desk-shop-aside" class="desk-shop-aside">
+          <div class="aside-head">
+            <strong>Shopping List</strong>
+            <button type="button" class="ghost small" data-tab="shopping">Open →</button>
+          </div>
+          <div id="aside-shop-list" class="aside-shop-list"></div>
+        </aside>
+        </div>
       </section>
 
       <!-- SHOPPING TAB -->
@@ -275,6 +308,7 @@
       <button data-tab="scan"><span class="m-icon">📷</span>Scan</button>
       <button data-tab="family"><span class="m-icon">👥</span>Family</button>
     </nav>
+    </div>
   </div>
 
   <!-- ADD / EDIT ITEM MODAL -->

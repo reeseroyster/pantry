@@ -1,0 +1,12 @@
+{
+  "name": "pantry-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "sync": "node sync-assets.mjs",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

@@ -56,7 +56,7 @@ app = FastAPI(title=APP_NAME, docs_url=None, redoc_url=None, openapi_url=None)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^(https://appassets\.androidplatform\.net|pantry://.*|capacitor://.*|http://localhost(:\d+)?|https://.*)$",
+    allow_origin_regex=r"^(https://appassets\.androidplatform\.net|pantry://.*|tauri://.*|https?://tauri\.localhost|capacitor://.*|http://localhost(:\d+)?|https://.*)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

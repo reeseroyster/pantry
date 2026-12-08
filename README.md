@@ -60,7 +60,17 @@ docker build -t pantry .
 docker run -d --name pantry -p 8080:8080 -v pantry_data:/data pantry
 ```
 
-## Mobile apps
+## Desktop & mobile apps
+
+### Desktop (Linux, Windows, macOS)
+
+Download the prebuilt installer for Linux (`.AppImage`, `.deb`, `.rpm`), Windows (`.exe`, `.msi`), or macOS (`.dmg`) from [Releases](https://github.com/reeseroyster/pantry/releases/latest), or build from source with Rust + Node:
+
+```bash
+cd desktop
+npm install
+npx tauri build
+```
 
 ### Android
 
