@@ -453,11 +453,11 @@
   }
 
   function startHeartbeat() {
-    if (heartbeatTimer || state.mode === "local") return;
+    if (heartbeatTimer || state.mode === "local" || !state.user) return;
     const isRemoteHttps = (state.serverUrl || location.origin).startsWith("https://");
     const intervalMs = isRemoteHttps ? 8000 : 3000;
     heartbeatTimer = setInterval(async () => {
-      if (state.mode === "local" || connStatus !== "online") { stopHeartbeat(); return; }
+      if (state.mode === "local" || !state.user || connStatus !== "online") { stopHeartbeat(); return; }
       try {
         const ctrl = new AbortController();
         const tid = setTimeout(() => ctrl.abort(), 1800);
@@ -478,9 +478,9 @@
   }
 
   function startReconnectLoop() {
-    if (reconnectTimer || state.mode === "local") return;
+    if (reconnectTimer || state.mode === "local" || !state.user) return;
     reconnectTimer = setInterval(async () => {
-      if (state.mode === "local") { stopReconnectLoop(); return; }
+      if (state.mode === "local" || !state.user) { stopReconnectLoop(); return; }
       try {
         const ctrl = new AbortController();
         const tid = setTimeout(() => ctrl.abort(), 1500);
@@ -488,8 +488,9 @@
         clearTimeout(tid);
         if (r.ok) {
           stopReconnectLoop();
+          if (!state.user) return;
           await flushOfflineQueue();
-          connectSSE();
+          if (state.user) connectSSE();
         }
       } catch {}
     }, 3000);
@@ -738,7 +739,7 @@
   }
 
   async function flushOfflineQueue() {
-    if (flushingQueue || state.mode === "local") return;
+    if (flushingQueue || state.mode === "local" || !state.user) return;
     const queue = loadOfflineQueue();
     if (!queue.length) {
       setConnStatus("online");
@@ -760,6 +761,12 @@
           credentials: state.serverUrl ? "omit" : "same-origin",
           headers,
         });
+        if (r.status === 401) {
+          clearLocalAuthSession({ wipeCache: true });
+          showAuth("login");
+          showAuthError("Your session ended or access was revoked.");
+          return;
+        }
         if (r.ok) {
           const d = await r.json();
           (d.items || []).forEach((it) => serverMap.set(it.id, it));
@@ -810,6 +817,11 @@
               idMap.set(op.tempId, data.item.id);
             }
             synced++;
+          } else if (res.status === 401) {
+            clearLocalAuthSession({ wipeCache: true });
+            showAuth("login");
+            showAuthError("Your session ended or access was revoked.");
+            return;
           } else if (res.status >= 500) {
             remaining.push(...queue.slice(i));
             break;
@@ -964,14 +976,7 @@
     try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text }; }
     if (res.status === 401 && state.user && !path.startsWith("/api/auth/")) {
       // Session revoked or user removed by admin: immediately lock out and clear local session
-      if (state.sse) { state.sse.close(); state.sse = null; }
-      stopHeartbeat();
-      stopReconnectLoop();
-      state.user = null;
-      state.token = "";
-      localStorage.removeItem("pantry_token");
-      saveCachedItems([]);
-      saveOfflineQueue([]);
+      clearLocalAuthSession({ wipeCache: true });
       showAuth("login");
       showAuthError("Your session ended or access was revoked.");
       throw new Error(data.detail || "Session expired");
@@ -1000,8 +1005,41 @@
   function profileKey(mode, url) {
     return `${mode}:${(url || "").replace(/\/+$/, "").toLowerCase()}`;
   }
+  function clearCurrentProfileSession() {
+    if (!isNative || !state.mode) return;
+    const key = profileKey(state.mode, state.mode === "host" ? "local-host" : state.serverUrl);
+    const list = loadProfiles();
+    let changed = false;
+    const updated = list.map((p) => {
+      if (p.key !== key) return p;
+      if (p.token || p.username) {
+        changed = true;
+        return { ...p, token: "", username: "", role: "" };
+      }
+      return p;
+    });
+    if (changed) {
+      saveProfiles(updated);
+      renderSavedHouseholds();
+    }
+  }
+  function clearLocalAuthSession({ wipeCache = false } = {}) {
+    if (state.sse) { state.sse.close(); state.sse = null; }
+    stopHeartbeat();
+    stopReconnectLoop();
+    state.user = null;
+    state.token = "";
+    localStorage.removeItem("pantry_token");
+    clearCurrentProfileSession();
+    if (wipeCache) {
+      saveCachedItems([]);
+      saveOfflineQueue([]);
+      saveBaseSnapshots({});
+    }
+  }
   function rememberCurrentProfile() {
     if (!isNative || !state.mode || !state.user) return;
+    if (state.mode !== "local" && (!state.token || !state.user.id)) return;
     const key = profileKey(state.mode, state.mode === "host" ? "local-host" : state.serverUrl);
     const list = loadProfiles();
     const entry = {
@@ -1012,6 +1050,7 @@
       lanUrl: state.lanUrl || "",
       token: state.token || "",
       username: state.user.username || "",
+      role: state.user.role || "member",
     };
     const idx = list.findIndex((p) => p.key === key);
     if (idx >= 0) list[idx] = entry;
@@ -1022,6 +1061,9 @@
     const p = loadProfiles().find((x) => x.key === key);
     if (!p) return;
     if (state.sse) { state.sse.close(); state.sse = null; }
+    stopHeartbeat();
+    stopReconnectLoop();
+    state.user = null;
     state.mode = p.mode;
     state.serverUrl = p.serverUrl || "";
     state.lanUrl = p.lanUrl || "";
@@ -1052,11 +1094,15 @@
         .map((p) => {
           const isActive = p.key === activeKey && !$("#app-view").classList.contains("hidden");
           const canTap = !isActive || includeActive;
-          const sub = p.mode === "host"
+          const baseSub = p.mode === "host"
             ? `Hosted on this device${p.lanUrl ? " · " + p.lanUrl : ""}`
             : p.mode === "local"
             ? "Offline local storage"
             : p.serverUrl;
+          const acctTag = p.mode === "local"
+            ? ""
+            : (p.token && p.username ? ` · @${p.username}` : " · signed out");
+          const sub = `${baseSub}${acctTag}`;
           return `
             <div class="invite-box" ${canTap ? `data-switch-profile="${esc(p.key)}"` : ""} style="margin-bottom:8px;align-items:center;gap:8px;cursor:${canTap ? "pointer" : "default"};${isActive ? "border-color:var(--accent);background:#122724;" : ""}">
               <div style="flex:1;min-width:0;overflow:hidden">
@@ -1146,12 +1192,12 @@
       st = await api("/api/auth/status");
     } catch (err) {
       const saved = loadProfiles().find((p) => p.key === profileKey(state.mode, state.mode === "host" ? "local-host" : state.serverUrl));
-      if (isNative && saved && saved.token) {
+      if (isNative && state.token && saved && saved.token && saved.token === state.token) {
         state.householdName = saved.name || "Pantry";
         state.categories = DEFAULT_CATEGORIES;
         state.locations = DEFAULT_LOCATIONS;
         populateSelects();
-        state.user = { id: 0, username: saved.username || "offline", display_name: saved.username || "Offline", role: "member" };
+        state.user = { id: 0, username: saved.username || "offline", display_name: saved.username || "Offline", role: saved.role || "member" };
         await enterApp();
         setConnStatus("off");
         toast("Host offline — changes will sync when reconnected");
@@ -1174,10 +1220,12 @@
     const inviteCode = params.get("invite");
 
     if (!st.initialized) {
+      clearLocalAuthSession();
       showAuth("setup");
       return;
     }
     if (!st.user) {
+      clearLocalAuthSession();
       if (inviteCode) {
         $("#join-code").value = inviteCode;
         showAuth("join");
@@ -1965,7 +2013,9 @@
 
   $("#change-server-btn").onclick = () => showAuth("connect");
   $("#switch-mode-btn").onclick = () => {
-    if (state.sse) state.sse.close();
+    if (state.sse) { state.sse.close(); state.sse = null; }
+    stopHeartbeat();
+    stopReconnectLoop();
     showAuth("connect");
   };
 
@@ -3268,11 +3318,10 @@
   });
 
   $("#logout-btn").addEventListener("click", async () => {
-    if (state.sse) state.sse.close();
     await api("/api/auth/logout", { method: "POST" }).catch(() => {});
-    state.user = null;
-    state.token = "";
-    localStorage.removeItem("pantry_token");
+    clearLocalAuthSession();
+    if ($("#login-user")) $("#login-user").value = "";
+    if ($("#login-pass")) $("#login-pass").value = "";
     showAuth("login");
   });
 
