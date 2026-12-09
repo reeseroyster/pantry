@@ -10,7 +10,21 @@ permissions:
   contents: write
 
 jobs:
+  create-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "Pantry $TAG" --generate-notes
+
   desktop:
+    needs: create-release
+    if: always() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
@@ -46,19 +60,47 @@ jobs:
         working-directory: desktop
         run: npm install
 
-      - name: Build & Upload Tauri Desktop Bundles
-        uses: tauri-apps/tauri-action@v0
+      - name: Build Tauri Desktop Bundles
+        working-directory: desktop
+        run: npx tauri build ${{ matrix.args }}
+
+      - name: Upload Linux Bundles
+        if: matrix.platform == 'ubuntu-22.04' && startsWith(github.ref, 'refs/tags/v')
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          projectPath: desktop
-          tagName: ${{ github.ref_name }}
-          releaseName: "Pantry ${{ github.ref_name }}"
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.args }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          mkdir -p release-assets
+          cp desktop/src-tauri/target/release/bundle/appimage/*.AppImage release-assets/pantry-linux.AppImage
+          cp desktop/src-tauri/target/release/bundle/deb/*.deb release-assets/pantry-linux.deb
+          cp desktop/src-tauri/target/release/bundle/rpm/*.rpm release-assets/pantry-linux.rpm
+          gh release upload "$TAG" release-assets/* --clobber
+
+      - name: Upload Windows Bundles
+        if: matrix.platform == 'windows-latest' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          mkdir -p release-assets
+          cp desktop/src-tauri/target/release/bundle/nsis/*-setup.exe release-assets/pantry-windows-setup.exe
+          cp desktop/src-tauri/target/release/bundle/msi/*.msi release-assets/pantry-windows.msi
+          gh release upload "$TAG" release-assets/* --clobber
+
+      - name: Upload macOS Bundle
+        if: matrix.platform == 'macos-latest' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          mkdir -p release-assets
+          cp desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg release-assets/pantry-macos.dmg
+          gh release upload "$TAG" release-assets/* --clobber
 
   android:
+    needs: create-release
+    if: always() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -82,5 +124,4 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ github.ref_name }}"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Pantry $TAG" --generate-notes
           gh release upload "$TAG" pantry-android.apk --clobber

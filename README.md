@@ -9,18 +9,30 @@
   <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/reeseroyster/pantry">
     <img src="https://img.shields.io/badge/Obtainium-Auto_Updates-8b5cf6?style=for-the-badge&logo=android&logoColor=ffffff" alt="Get it on Obtainium" />
   </a>
-  <a href="https://github.com/reeseroyster/pantry/releases/latest">
+  <a href="https://github.com/reeseroyster/pantry/releases/latest/download/pantry-windows-setup.exe">
+    <img src="https://img.shields.io/badge/Windows-Download_EXE-60a5fa?style=for-the-badge&logo=windows&logoColor=062117" alt="Download for Windows" />
+  </a>
+  <a href="https://github.com/reeseroyster/pantry/releases/latest/download/pantry-macos.dmg">
+    <img src="https://img.shields.io/badge/macOS-Download_DMG-e6edf3?style=for-the-badge&logo=apple&logoColor=0d1117" alt="Download for macOS" />
+  </a>
+  <a href="#downloads">
     <img src="https://img.shields.io/badge/Linux-AppImage_%2F_DEB_%2F_RPM-f59e0b?style=for-the-badge&logo=linux&logoColor=062117" alt="Download for Linux" />
-  </a>
-  <a href="https://github.com/reeseroyster/pantry/releases/latest">
-    <img src="https://img.shields.io/badge/macOS-Universal_DMG-e6edf3?style=for-the-badge&logo=apple&logoColor=0d1117" alt="Download for macOS" />
-  </a>
-  <a href="https://github.com/reeseroyster/pantry/releases/latest">
-    <img src="https://img.shields.io/badge/Windows-EXE_%2F_MSI-60a5fa?style=for-the-badge&logo=windows&logoColor=062117" alt="Download for Windows" />
   </a>
 </p>
 
 Self-hosted household inventory and shopping list. Track what you have at home, mark items **Low** or **Out** to add them to your shopping list, and restock by barcode or receipt scan. Syncs live across your family's devices with offline support and no cloud accounts.
+
+## Downloads
+
+| Platform | Direct Download | Which one to pick |
+| :--- | :--- | :--- |
+| **Android** | [pantry-android.apk](https://github.com/reeseroyster/pantry/releases/latest/download/pantry-android.apk) · [Obtainium](https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/reeseroyster/pantry) | Direct APK install, or Obtainium for automatic updates |
+| **Windows** | [pantry-windows-setup.exe](https://github.com/reeseroyster/pantry/releases/latest/download/pantry-windows-setup.exe) · [pantry-windows.msi](https://github.com/reeseroyster/pantry/releases/latest/download/pantry-windows.msi) | Use `.exe` for most PCs (`.msi` for managed installs) |
+| **macOS** | [pantry-macos.dmg](https://github.com/reeseroyster/pantry/releases/latest/download/pantry-macos.dmg) | Universal build for Apple Silicon and Intel Macs |
+| **Linux** | [.AppImage](https://github.com/reeseroyster/pantry/releases/latest/download/pantry-linux.AppImage) · [.deb](https://github.com/reeseroyster/pantry/releases/latest/download/pantry-linux.deb) · [.rpm](https://github.com/reeseroyster/pantry/releases/latest/download/pantry-linux.rpm) | `.deb` for Ubuntu/Debian, `.rpm` for Fedora/RHEL, `.AppImage` for Arch or other distros |
+| **iPhone / Web** | No download needed | Open your household invite link in Safari, then tap **Share -> Add to Home Screen** |
+
+All release files are also listed on the [latest release page](https://github.com/reeseroyster/pantry/releases/latest).
 
 ## Quick Start
 
