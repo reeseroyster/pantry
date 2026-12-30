@@ -14,7 +14,7 @@ from PIL import Image, ImageEnhance, ImageOps
 SKIP_PATTERNS = [
     re.compile(r"\b(sub\s*total|subtotal|total|tax|sales\s*tax|balance|change|cash|tender)\b", re.I),
     re.compile(r"\b(visa|mastercard|amex|discover|debit|credit|eft|chip|auth|approval|aid|tvr|tsi)\b", re.I),
-    re.compile(r"\b(thank\s*you|welcome|store\s*#|cashier|register|terminal|trans|receipt|member|rewards|savings|you\s*saved)\b", re.I),
+    re.compile(r"\b(thank\s*you|welcome|store\s*#?\s*\d+|cashier|register|terminal|trans|receipt|member|rewards|savings|you\s*saved)\b", re.I),
     re.compile(r"\b(return\s*policy|survey|www\.|http|\.com|tel:|phone|fax)\b", re.I),
     re.compile(r"^\s*[\d\s\-/:\.#*]+$"),
     re.compile(r"\d{1,2}/\d{1,2}/\d{2,4}"),
@@ -25,6 +25,7 @@ SKIP_PATTERNS = [
 PRICE_TAIL_RE = re.compile(r"^(.*?)\s+\$?\s*(-?\d+\.\d{2})\s*[A-Za-z]?\s*$")
 QTY_PREFIX_RE = re.compile(r"^\s*(\d+)\s*(?:x|X|@|\*)\s+(.+)$")
 QTY_AT_RE = re.compile(r"(\d+)\s*@\s*\$?\d+\.\d{2}")
+UNIT_PRICE_RE = re.compile(r"^[^A-Za-z]{1,8}\s+\$?(\d+\.\d{2})\s*$")
 LEADING_SKU_RE = re.compile(r"^\s*\d{4,14}\s+")
 
 VISION_PROMPT = """You are reading a store receipt photo for a household inventory app.
@@ -206,6 +207,16 @@ def parse_receipt_text(raw_text: str, catalog: list[dict[str, Any]]) -> list[dic
     for ln in lines:
         if len(ln) < 3:
             continue
+        # OCR often garbles the "@" in "3 @ 2.97" ("30 2.97"). The line total above still
+        # gives the count: 8.91 / 2.97 = 3.
+        m_unit = UNIT_PRICE_RE.match(ln)
+        if m_unit and items and items[-1]["quantity"] == 1 and items[-1]["price"]:
+            unit = float(m_unit.group(1))
+            count = round(items[-1]["price"] / unit) if unit > 0 else 0
+            if 2 <= count <= 99 and abs(count * unit - items[-1]["price"]) < 0.015:
+                items[-1]["quantity"] = count
+                continue
+
         if any(p.search(ln) for p in SKIP_PATTERNS):
             continue
 
@@ -258,7 +269,9 @@ def parse_receipt_text(raw_text: str, catalog: list[dict[str, Any]]) -> list[dic
             }
         )
 
-    return items
+    # Unpriced lines above the first priced one are the store name and address.
+    first = next((i for i, it in enumerate(items) if it["price"] is not None), 0)
+    return items[first:]
 
 
 TEXT_CLEAN_PROMPT = """You are cleaning raw OCR lines from a store receipt for a household inventory app.
