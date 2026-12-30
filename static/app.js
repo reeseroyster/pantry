@@ -851,7 +851,7 @@
       return localApi(path, opts);
     }
     const method = (opts.method || "GET").toUpperCase();
-    const isOfflineSafeMut = method !== "GET" && (path.startsWith("/api/items") || path.startsWith("/api/shopping") || path.startsWith("/api/receipt"));
+    const isOfflineSafeMut = method !== "GET" && (path.startsWith("/api/items") || path.startsWith("/api/shopping") || path === "/api/receipt/commit");
 
     // Instant 0ms offline path when we already know the host is disconnected
     if (connStatus === "off") {
